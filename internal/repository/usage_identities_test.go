@@ -523,6 +523,78 @@ func TestUsageIdentityAggregateStatsDeletedIdentityStillAggregates(t *testing.T)
 	}
 }
 
+func TestUsageIdentityReplaceDoesNotRewriteAlreadyDeletedRows(t *testing.T) {
+	db := openTestDatabase(t)
+	ctx := context.Background()
+	originalDeletedAt := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	now := originalDeletedAt.Add(72 * time.Hour)
+
+	seed := []models.UsageIdentity{
+		{Name: "Already Deleted", AuthType: models.UsageIdentityAuthTypeAuthFile, AuthTypeName: "oauth", Identity: "auth-old", IsDeleted: true, DeletedAt: &originalDeletedAt},
+		{Name: "Active", AuthType: models.UsageIdentityAuthTypeAuthFile, AuthTypeName: "oauth", Identity: "auth-keep"},
+	}
+	if err := db.Create(&seed).Error; err != nil {
+		t.Fatalf("seed usage identities: %v", err)
+	}
+
+	if err := ReplaceUsageIdentitiesForAuthType(ctx, db, []models.UsageIdentity{
+		{Name: "Active", AuthTypeName: "oauth", Identity: "auth-keep"},
+	}, models.UsageIdentityAuthTypeAuthFile, now); err != nil {
+		t.Fatalf("ReplaceUsageIdentitiesForAuthType returned error: %v", err)
+	}
+
+	var deleted models.UsageIdentity
+	if err := db.Where("auth_type = ? AND identity = ?", models.UsageIdentityAuthTypeAuthFile, "auth-old").First(&deleted).Error; err != nil {
+		t.Fatalf("load deleted identity: %v", err)
+	}
+	if deleted.DeletedAt == nil || !deleted.DeletedAt.Equal(originalDeletedAt) {
+		t.Fatalf("expected original deleted_at %s to be preserved, got %+v", originalDeletedAt, deleted.DeletedAt)
+	}
+}
+
+func TestUsageIdentityAggregateStatsIncrementalReusesWatermark(t *testing.T) {
+	db := openTestDatabase(t)
+	ctx := context.Background()
+	now := time.Date(2026, 5, 4, 18, 0, 0, 0, time.UTC)
+
+	identity := models.UsageIdentity{Name: "Incremental", AuthType: models.UsageIdentityAuthTypeAuthFile, AuthTypeName: "oauth", Identity: "auth-incremental", Type: "account", Provider: "claude"}
+	if err := db.Create(&identity).Error; err != nil {
+		t.Fatalf("seed usage identity: %v", err)
+	}
+	firstEvent := models.UsageEvent{EventKey: "incremental-1", APIGroupKey: "g1", AuthType: "oauth", AuthIndex: "auth-incremental", Timestamp: now.Add(-time.Hour), TotalTokens: 10, InputTokens: 10}
+	if err := db.Create(&firstEvent).Error; err != nil {
+		t.Fatalf("seed first event: %v", err)
+	}
+
+	sinceID, known, err := AggregateUsageIdentityStatsIncremental(ctx, db, now, 0, nil)
+	if err != nil {
+		t.Fatalf("cold AggregateUsageIdentityStatsIncremental returned error: %v", err)
+	}
+	if sinceID != firstEvent.ID || known == nil || len(known) != 1 {
+		t.Fatalf("unexpected cold aggregate state: since=%d known=%v", sinceID, known)
+	}
+
+	secondEvent := models.UsageEvent{EventKey: "incremental-2", APIGroupKey: "g1", AuthType: "oauth", AuthIndex: "auth-incremental", Timestamp: now, Failed: true, TotalTokens: 20, InputTokens: 20}
+	if err := db.Create(&secondEvent).Error; err != nil {
+		t.Fatalf("seed second event: %v", err)
+	}
+	nextID, nextKnown, err := AggregateUsageIdentityStatsIncremental(ctx, db, now.Add(time.Hour), sinceID, known)
+	if err != nil {
+		t.Fatalf("incremental AggregateUsageIdentityStatsIncremental returned error: %v", err)
+	}
+	if nextID != secondEvent.ID || len(nextKnown) != 1 {
+		t.Fatalf("unexpected incremental state: since=%d known=%v", nextID, nextKnown)
+	}
+
+	var got models.UsageIdentity
+	if err := db.First(&got, identity.ID).Error; err != nil {
+		t.Fatalf("load usage identity: %v", err)
+	}
+	if got.TotalRequests != 2 || got.SuccessCount != 1 || got.FailureCount != 1 || got.InputTokens != 30 || got.TotalTokens != 30 || got.LastAggregatedUsageEventID != secondEvent.ID {
+		t.Fatalf("expected incremental stats to include both events once, got %+v", got)
+	}
+}
+
 func usageIdentitiesByIdentity(rows []models.UsageIdentity) map[string]models.UsageIdentity {
 	result := make(map[string]models.UsageIdentity, len(rows))
 	for _, row := range rows {

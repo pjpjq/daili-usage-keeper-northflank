@@ -29,6 +29,13 @@ func OpenDatabase(cfg config.Config) (*gorm.DB, error) {
 		if err != nil {
 			return nil, fmt.Errorf("open postgres database: %w", err)
 		}
+		sqlDB, err := db.DB()
+		if err != nil {
+			return nil, fmt.Errorf("configure postgres database: %w", err)
+		}
+		sqlDB.SetMaxOpenConns(10)
+		sqlDB.SetMaxIdleConns(5)
+		sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	} else {
 		dsn := sqliteDSN(cfg.SQLitePath)
 		db, err = gorm.Open(sqlite.Open(dsn), &gorm.Config{})
@@ -108,7 +115,12 @@ func CleanupStorage(db *gorm.DB, now time.Time) (StorageCleanupResult, error) {
 	if err != nil {
 		return StorageCleanupResult{RedisInbox: redisResult}, err
 	}
-	if err := db.Exec("VACUUM").Error; err != nil {
+	vacuumSQL := "VACUUM"
+	if db.Dialector != nil && db.Dialector.Name() == "postgres" {
+		// Shared Postgres: only compact the inbox table instead of VACUUMing every large table in the database.
+		vacuumSQL = "VACUUM redis_usage_inboxes"
+	}
+	if err := db.Exec(vacuumSQL).Error; err != nil {
 		return StorageCleanupResult{RedisInbox: redisResult}, err
 	}
 	return StorageCleanupResult{RedisInbox: redisResult}, nil

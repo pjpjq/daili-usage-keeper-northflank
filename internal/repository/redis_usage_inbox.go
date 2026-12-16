@@ -28,6 +28,11 @@ type RedisInboxInsert struct {
 	PoppedAt   time.Time
 }
 
+type RedisInboxProcessedUpdate struct {
+	ID       uint
+	EventKey string
+}
+
 type RedisUsageInboxCleanupResult struct {
 	ProcessedDeleted int64
 	FailedDeleted    int64
@@ -66,6 +71,49 @@ func MarkRedisUsageInboxProcessed(db *gorm.DB, id uint, eventKey string, process
 		"processed_at":    processedAt.UTC(),
 		"last_error":      "",
 	}).Error
+}
+
+// MarkRedisUsageInboxBatchProcessed 批量标记沉淀消息，Postgres 用单条 UPDATE ... FROM (VALUES ...) 避免每行一次往返。
+func MarkRedisUsageInboxBatchProcessed(db *gorm.DB, updates []RedisInboxProcessedUpdate, processedAt time.Time) error {
+	if db == nil {
+		return fmt.Errorf("database is nil")
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+
+	if db.Dialector != nil && db.Dialector.Name() == "postgres" {
+		const batchSize = 500
+		for start := 0; start < len(updates); start += batchSize {
+			end := min(start+batchSize, len(updates))
+			batch := updates[start:end]
+			var builder strings.Builder
+			builder.WriteString("UPDATE redis_usage_inboxes AS i SET status = ?, processed_at = ?, last_error = '', usage_event_key = u.event_key FROM (VALUES ")
+			args := make([]any, 0, 2+len(batch)*2)
+			args = append(args, RedisUsageInboxStatusProcessed, processedAt.UTC())
+			for index, update := range batch {
+				if index > 0 {
+					builder.WriteString(", ")
+				}
+				builder.WriteString("(?, ?)")
+				args = append(args, update.ID, update.EventKey)
+			}
+			builder.WriteString(") AS u(id, event_key) WHERE i.id = u.id")
+			if err := db.Exec(builder.String(), args...).Error; err != nil {
+				return fmt.Errorf("batch mark redis usage inbox processed: %w", err)
+			}
+		}
+		return nil
+	}
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, update := range updates {
+			if err := MarkRedisUsageInboxProcessed(tx, update.ID, update.EventKey, processedAt); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func MarkRedisUsageInboxDecodeFailed(db *gorm.DB, id uint, decodeErr error) error {

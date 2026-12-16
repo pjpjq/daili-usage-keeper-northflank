@@ -90,6 +90,41 @@ func TestRedisUsageInboxStatusTransitions(t *testing.T) {
 	}
 }
 
+func TestMarkRedisUsageInboxBatchProcessedUpdatesAllRows(t *testing.T) {
+	db := openTestDatabase(t)
+	poppedAt := time.Date(2026, 4, 27, 10, 0, 0, 0, time.UTC)
+	processedAt := poppedAt.Add(time.Minute)
+
+	rows, err := InsertRedisUsageInboxMessages(db, []RedisInboxInsert{
+		{QueueKey: "queue", RawMessage: `{"request_id":"one"}`, PoppedAt: poppedAt},
+		{QueueKey: "queue", RawMessage: `{"request_id":"two"}`, PoppedAt: poppedAt},
+	})
+	if err != nil {
+		t.Fatalf("InsertRedisUsageInboxMessages returned error: %v", err)
+	}
+
+	updates := []RedisInboxProcessedUpdate{
+		{ID: rows[0].ID, EventKey: "event-one"},
+		{ID: rows[1].ID, EventKey: "event-two"},
+	}
+	if err := MarkRedisUsageInboxBatchProcessed(db, updates, processedAt); err != nil {
+		t.Fatalf("MarkRedisUsageInboxBatchProcessed returned error: %v", err)
+	}
+
+	var stored []models.RedisUsageInbox
+	if err := db.Order("id asc").Find(&stored).Error; err != nil {
+		t.Fatalf("load inbox rows: %v", err)
+	}
+	if len(stored) != 2 {
+		t.Fatalf("expected 2 rows, got %d", len(stored))
+	}
+	for index, row := range stored {
+		if row.Status != RedisUsageInboxStatusProcessed || row.UsageEventKey != updates[index].EventKey || row.ProcessedAt == nil || !row.ProcessedAt.Equal(processedAt) {
+			t.Fatalf("unexpected batch processed row %d: %+v", index, row)
+		}
+	}
+}
+
 func TestRedisUsageInboxFailureTransitionsBoundErrors(t *testing.T) {
 	db := openTestDatabase(t)
 	poppedAt := time.Date(2026, 4, 27, 10, 0, 0, 0, time.UTC)

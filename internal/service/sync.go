@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"cpa-usage-keeper/internal/config"
@@ -53,6 +54,10 @@ type SyncService struct {
 	metadataFetcher MetadataFetcher
 	baseURL         string
 	now             func() time.Time
+
+	aggMu                 sync.Mutex
+	lastAggregatedEventID uint
+	knownIdentityIDs      map[uint]struct{}
 }
 
 type SyncResult struct {
@@ -164,7 +169,14 @@ func (s *SyncService) SyncMetadata(ctx context.Context) error {
 	upsertErr := joinErrors(authSyncErr, providerSyncErr)
 	var aggregateErr error
 	if upsertErr == nil {
-		aggregateErr = repository.AggregateUsageIdentityStats(ctx, s.db, fetchedAt)
+		s.aggMu.Lock()
+		nextEventID, nextKnown, err := repository.AggregateUsageIdentityStatsIncremental(ctx, s.db, fetchedAt, s.lastAggregatedEventID, s.knownIdentityIDs)
+		if err == nil {
+			s.lastAggregatedEventID = nextEventID
+			s.knownIdentityIDs = nextKnown
+		}
+		s.aggMu.Unlock()
+		aggregateErr = err
 		if aggregateErr != nil {
 			aggregateErr = fmt.Errorf("aggregate usage identity stats: %w", aggregateErr)
 		}
@@ -305,10 +317,12 @@ func (s *SyncService) processRedisInboxRows(inboxRows []models.RedisUsageInbox, 
 		markRedisInboxRowsProcessFailed(s.db, validRows, err)
 		return &RedisBatchSyncResult{Status: result.Status}, err
 	}
+	processedUpdates := make([]repository.RedisInboxProcessedUpdate, 0, len(validRows))
 	for i, row := range validRows {
-		if markErr := repository.MarkRedisUsageInboxProcessed(s.db, row.ID, events[i].EventKey, fetchedAt); markErr != nil {
-			return &RedisBatchSyncResult{Status: "failed"}, fmt.Errorf("mark redis usage inbox processed: %w", markErr)
-		}
+		processedUpdates = append(processedUpdates, repository.RedisInboxProcessedUpdate{ID: row.ID, EventKey: events[i].EventKey})
+	}
+	if markErr := repository.MarkRedisUsageInboxBatchProcessed(s.db, processedUpdates, fetchedAt); markErr != nil {
+		return &RedisBatchSyncResult{Status: "failed"}, fmt.Errorf("mark redis usage inbox processed: %w", markErr)
 	}
 	logrus.WithFields(logrus.Fields{
 		"processed_rows":  len(validRows),

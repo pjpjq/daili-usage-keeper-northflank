@@ -13,13 +13,16 @@ import (
 type usageService struct {
 	db                 *gorm.DB
 	overviewAllCache   usageOverviewCache
+	analysisAllCache   usageAnalysisCache
 	filterOptionsCache usageEventFilterOptionsCache
 	buildOverview      func(UsageFilter) (*UsageOverviewSnapshot, error)
+	buildAnalysis      func(UsageFilter) (*UsageAnalysisSnapshot, error)
 	loadFilterOptions  func(context.Context, UsageFilter) (*UsageEventFilterOptions, error)
 	now                func() time.Time
 }
 
-const usageOverviewCacheTTL = 60 * time.Second
+// All-range aggregation is a full-history scan; keep it on a 5-minute SWR cycle instead of 60s.
+const usageOverviewCacheTTL = 5 * time.Minute
 
 type usageOverviewCache struct {
 	mu          sync.Mutex
@@ -37,9 +40,18 @@ type usageEventFilterOptionsCache struct {
 	ready       chan struct{}
 }
 
+type usageAnalysisCache struct {
+	mu          sync.Mutex
+	value       *UsageAnalysisSnapshot
+	refreshedAt time.Time
+	refreshing  bool
+	ready       chan struct{}
+}
+
 func NewUsageService(db *gorm.DB) UsageProvider {
 	service := &usageService{db: db, now: time.Now}
 	service.buildOverview = service.buildUsageOverviewFromRepository
+	service.buildAnalysis = service.buildUsageAnalysisFromRepository
 	service.loadFilterOptions = service.loadUsageEventFilterOptionsFromRepository
 	return service
 }
@@ -287,7 +299,7 @@ func (s *usageService) ListUsageEventFilterOptions(ctx context.Context, filter U
 }
 
 func (s *usageService) loadUsageEventFilterOptionsFromRepository(ctx context.Context, filter UsageFilter) (*UsageEventFilterOptions, error) {
-	options, err := repository.ListUsageEventFilterOptionsWithFilter(dbWithContext(s.db, ctx), repository.UsageQueryFilter{
+	options, err := repository.ListUsageEventModelOptionsWithFilter(dbWithContext(s.db, ctx), repository.UsageQueryFilter{
 		StartTime: filter.StartTime,
 		EndTime:   filter.EndTime,
 	})
@@ -318,7 +330,79 @@ func (s *usageService) ListUsageCredentialStats(ctx context.Context, filter Usag
 }
 
 func (s *usageService) GetUsageAnalysis(_ context.Context, filter UsageFilter) (*UsageAnalysisSnapshot, error) {
+	if filter.Range != "all" || filter.StartTime != nil || filter.EndTime != nil {
+		return s.buildAnalysisOrDefault(filter)
+	}
+
+	cache := &s.analysisAllCache
+	cache.mu.Lock()
+	for {
+		if cache.value != nil {
+			value := cache.value
+			if s.now().Before(cache.refreshedAt.Add(usageOverviewCacheTTL)) {
+				cache.mu.Unlock()
+				return value, nil
+			}
+			if !cache.refreshing {
+				cache.refreshing = true
+				cache.ready = make(chan struct{})
+				go s.refreshUsageAnalysisAll()
+			}
+			cache.mu.Unlock()
+			return value, nil
+		}
+
+		if cache.refreshing {
+			ready := cache.ready
+			cache.mu.Unlock()
+			<-ready
+			cache.mu.Lock()
+			continue
+		}
+
+		cache.refreshing = true
+		cache.ready = make(chan struct{})
+		cache.mu.Unlock()
+
+		value, err := s.buildAnalysisOrDefault(filter)
+		cache.mu.Lock()
+		if err == nil {
+			cache.value = value
+			cache.refreshedAt = s.now()
+		}
+		cache.refreshing = false
+		close(cache.ready)
+		cache.ready = nil
+		cache.mu.Unlock()
+		return value, err
+	}
+}
+
+func (s *usageService) refreshUsageAnalysisAll() {
+	value, err := s.buildAnalysisOrDefault(UsageFilter{Range: "all"})
+
+	cache := &s.analysisAllCache
+	cache.mu.Lock()
+	if err == nil {
+		cache.value = value
+		cache.refreshedAt = s.now()
+	}
+	cache.refreshing = false
+	close(cache.ready)
+	cache.ready = nil
+	cache.mu.Unlock()
+}
+
+func (s *usageService) buildAnalysisOrDefault(filter UsageFilter) (*UsageAnalysisSnapshot, error) {
+	if s.buildAnalysis != nil {
+		return s.buildAnalysis(filter)
+	}
+	return s.buildUsageAnalysisFromRepository(filter)
+}
+
+func (s *usageService) buildUsageAnalysisFromRepository(filter UsageFilter) (*UsageAnalysisSnapshot, error) {
 	apiRows, modelRows, err := repository.ListUsageAnalysisWithFilter(s.db, repository.UsageQueryFilter{
+		Range:     filter.Range,
 		StartTime: filter.StartTime,
 		EndTime:   filter.EndTime,
 	})

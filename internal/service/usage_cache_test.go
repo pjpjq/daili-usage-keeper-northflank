@@ -219,6 +219,32 @@ func TestUsageEventFilterOptionsCacheSharesInFlightAndExpiresByTTL(t *testing.T)
 	}
 }
 
+func TestUsageAnalysisAllCacheCachesOnlyUnboundedAllRange(t *testing.T) {
+	now := time.Date(2026, 7, 22, 0, 0, 0, 0, time.UTC)
+	var builds atomic.Int32
+	provider := &usageService{
+		now: func() time.Time { return now },
+		buildAnalysis: func(UsageFilter) (*UsageAnalysisSnapshot, error) {
+			return &UsageAnalysisSnapshot{Models: []UsageAnalysisModelStat{{Model: "m", TotalRequests: int64(builds.Add(1))}}}, nil
+		},
+	}
+
+	first, err := provider.GetUsageAnalysis(context.Background(), UsageFilter{Range: "all"})
+	if err != nil || first == nil || first.Models[0].TotalRequests != 1 {
+		t.Fatalf("unexpected first analysis: %+v err=%v", first, err)
+	}
+	if _, err := provider.GetUsageAnalysis(context.Background(), UsageFilter{Range: "all"}); err != nil {
+		t.Fatalf("cached analysis returned error: %v", err)
+	}
+	start := now.Add(-time.Hour)
+	if _, err := provider.GetUsageAnalysis(context.Background(), UsageFilter{Range: "all", StartTime: &start}); err != nil {
+		t.Fatalf("bounded analysis returned error: %v", err)
+	}
+	if got := builds.Load(); got != 2 {
+		t.Fatalf("expected only unbounded all-range to be cached, got %d builds", got)
+	}
+}
+
 func usageOverviewCacheTestSnapshot(requestCount int32) *UsageOverviewSnapshot {
 	return &UsageOverviewSnapshot{Summary: UsageOverviewSummary{RequestCount: int64(requestCount)}}
 }

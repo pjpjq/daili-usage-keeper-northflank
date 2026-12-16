@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"sort"
@@ -9,6 +10,7 @@ import (
 
 	"cpa-usage-keeper/internal/cpa"
 	"cpa-usage-keeper/internal/models"
+	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 )
 
@@ -96,6 +98,18 @@ func ListUsageEventFilterOptionsWithFilter(db *gorm.DB, filter UsageQueryFilter)
 		return nil, err
 	}
 	return &UsageEventFilterOptionsRecord{Models: models, Sources: sources}, nil
+}
+
+// ListUsageEventModelOptionsWithFilter 只取 model facet；source 选项由 usage_identities 构建，避免无用的全表 distinct 扫描。
+func ListUsageEventModelOptionsWithFilter(db *gorm.DB, filter UsageQueryFilter) (*UsageEventFilterOptionsRecord, error) {
+	if db == nil {
+		return nil, fmt.Errorf("database is nil")
+	}
+	models, err := listUsageEventFacetValues(db, filter, "model")
+	if err != nil {
+		return nil, err
+	}
+	return &UsageEventFilterOptionsRecord{Models: models, Sources: []string{}}, nil
 }
 
 func listUsageEventFacetValues(db *gorm.DB, filter UsageQueryFilter, column string) ([]string, error) {
@@ -205,52 +219,27 @@ func ListUsageAnalysisWithFilter(db *gorm.DB, filter UsageQueryFilter) ([]UsageA
 		return nil, nil, fmt.Errorf("database is nil")
 	}
 
-	baseQuery := applyUsageEventsListFilter(db.Model(&models.UsageEvent{}), filter)
-
-	apiQuery := baseQuery.Session(&gorm.Session{})
-	apiQuery = apiQuery.Select(strings.Join([]string{
-		"TRIM(api_group_key) AS api_group_key",
-		"COUNT(*) AS total_requests",
-		"SUM(CASE WHEN failed THEN 0 ELSE 1 END) AS success_count",
-		"SUM(CASE WHEN failed THEN 1 ELSE 0 END) AS failure_count",
-		"SUM(input_tokens) AS input_tokens",
-		"SUM(output_tokens) AS output_tokens",
-		"SUM(reasoning_tokens) AS reasoning_tokens",
-		"SUM(cached_tokens) AS cached_tokens",
-		"SUM(total_tokens) AS total_tokens",
-	}, ", "))
-	apiQuery = apiQuery.Group("TRIM(api_group_key)")
-	apiQuery = apiQuery.Order("total_requests DESC, api_group_key ASC")
-
-	var apiRows []UsageAnalysisAPIStatRecord
-	if err := apiQuery.Scan(&apiRows).Error; err != nil {
-		return nil, nil, fmt.Errorf("load usage analysis api stats: %w", err)
+	// 单次 api+model 聚合替代原先三次全表扫描；API/Model 维度在 Go 内归并。
+	queryDB := db
+	ownTransaction := false
+	if db.Dialector != nil && db.Dialector.Name() == "postgres" {
+		if _, alreadyInTransaction := db.Statement.ConnPool.(*sql.Tx); !alreadyInTransaction {
+			queryDB = db.Begin(&sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+			if queryDB.Error != nil {
+				return nil, nil, fmt.Errorf("begin usage analysis transaction: %w", queryDB.Error)
+			}
+			ownTransaction = true
+			defer func() { _ = queryDB.Rollback() }()
+		}
+		if err := queryDB.Exec("SET LOCAL jit = off").Error; err != nil {
+			return nil, nil, fmt.Errorf("disable jit for usage analysis: %w", err)
+		}
+		if err := queryDB.Exec("SET LOCAL enable_sort = off").Error; err != nil {
+			return nil, nil, fmt.Errorf("disable sort for usage analysis: %w", err)
+		}
 	}
-
-	modelQuery := baseQuery.Session(&gorm.Session{})
-	modelQuery = modelQuery.Select(strings.Join([]string{
-		"TRIM(model) AS model",
-		"COUNT(*) AS total_requests",
-		"SUM(CASE WHEN failed THEN 0 ELSE 1 END) AS success_count",
-		"SUM(CASE WHEN failed THEN 1 ELSE 0 END) AS failure_count",
-		"SUM(input_tokens) AS input_tokens",
-		"SUM(output_tokens) AS output_tokens",
-		"SUM(reasoning_tokens) AS reasoning_tokens",
-		"SUM(cached_tokens) AS cached_tokens",
-		"SUM(total_tokens) AS total_tokens",
-		"SUM(latency_ms) AS total_latency_ms",
-		"SUM(CASE WHEN latency_ms > 0 THEN 1 ELSE 0 END) AS latency_sample_count",
-	}, ", "))
-	modelQuery = modelQuery.Group("TRIM(model)")
-	modelQuery = modelQuery.Order("total_requests DESC, model ASC")
-
-	var modelRows []UsageAnalysisModelStatRecord
-	if err := modelQuery.Scan(&modelRows).Error; err != nil {
-		return nil, nil, fmt.Errorf("load usage analysis model stats: %w", err)
-	}
-
-	apiModelQuery := baseQuery.Session(&gorm.Session{})
-	apiModelQuery = apiModelQuery.Select(strings.Join([]string{
+	query := applyUsageEventsListFilter(queryDB.Model(&models.UsageEvent{}), filter)
+	query = query.Select(strings.Join([]string{
 		"TRIM(api_group_key) AS api_group_key",
 		"TRIM(model) AS model",
 		"COUNT(*) AS total_requests",
@@ -264,8 +253,7 @@ func ListUsageAnalysisWithFilter(db *gorm.DB, filter UsageQueryFilter) ([]UsageA
 		"SUM(latency_ms) AS total_latency_ms",
 		"SUM(CASE WHEN latency_ms > 0 THEN 1 ELSE 0 END) AS latency_sample_count",
 	}, ", "))
-	apiModelQuery = apiModelQuery.Group("TRIM(api_group_key), TRIM(model)")
-	apiModelQuery = apiModelQuery.Order("api_group_key ASC, total_requests DESC, model ASC")
+	query = query.Group("TRIM(api_group_key), TRIM(model)")
 
 	var apiModelRows []struct {
 		APIGroupKey        string
@@ -281,14 +269,98 @@ func ListUsageAnalysisWithFilter(db *gorm.DB, filter UsageQueryFilter) ([]UsageA
 		TotalLatencyMS     int64
 		LatencySampleCount int64
 	}
-	if err := apiModelQuery.Scan(&apiModelRows).Error; err != nil {
+	unbounded := filter.Range == "all" && filter.StartTime == nil && filter.EndTime == nil
+	if unbounded {
+		var minID, maxID uint
+		if err := queryDB.Model(&models.UsageEvent{}).Select("COALESCE(MIN(id), 0)").Scan(&minID).Error; err != nil {
+			return nil, nil, fmt.Errorf("load min usage event id: %w", err)
+		}
+		if err := queryDB.Model(&models.UsageEvent{}).Select("COALESCE(MAX(id), 0)").Scan(&maxID).Error; err != nil {
+			return nil, nil, fmt.Errorf("load max usage event id: %w", err)
+		}
+		const idChunk uint = 500000
+		cursor := uint(0)
+		if minID > 0 {
+			cursor = minID - 1
+		}
+		for cursor < maxID {
+			end := cursor + idChunk
+			if end > maxID {
+				end = maxID
+			}
+			var chunkRows []struct {
+				APIGroupKey        string
+				Model              string
+				TotalRequests      int64
+				SuccessCount       int64
+				FailureCount       int64
+				InputTokens        int64
+				OutputTokens       int64
+				ReasoningTokens    int64
+				CachedTokens       int64
+				TotalTokens        int64
+				TotalLatencyMS     int64
+				LatencySampleCount int64
+			}
+			chunkQuery := applyUsageEventsListFilter(queryDB.Model(&models.UsageEvent{}), filter).
+				Where("id > ? AND id <= ?", cursor, end).
+				Select(strings.Join([]string{
+					"TRIM(api_group_key) AS api_group_key",
+					"TRIM(model) AS model",
+					"COUNT(*) AS total_requests",
+					"SUM(CASE WHEN failed THEN 0 ELSE 1 END) AS success_count",
+					"SUM(CASE WHEN failed THEN 1 ELSE 0 END) AS failure_count",
+					"SUM(input_tokens) AS input_tokens",
+					"SUM(output_tokens) AS output_tokens",
+					"SUM(reasoning_tokens) AS reasoning_tokens",
+					"SUM(cached_tokens) AS cached_tokens",
+					"SUM(total_tokens) AS total_tokens",
+					"SUM(latency_ms) AS total_latency_ms",
+					"SUM(CASE WHEN latency_ms > 0 THEN 1 ELSE 0 END) AS latency_sample_count",
+				}, ", ")).
+				Group("TRIM(api_group_key), TRIM(model)")
+			if err := chunkQuery.Scan(&chunkRows).Error; err != nil {
+				return nil, nil, fmt.Errorf("load usage analysis api model chunk: %w", err)
+			}
+			for _, row := range chunkRows {
+				apiModelRows = append(apiModelRows, struct {
+					APIGroupKey        string
+					Model              string
+					TotalRequests      int64
+					SuccessCount       int64
+					FailureCount       int64
+					InputTokens        int64
+					OutputTokens       int64
+					ReasoningTokens    int64
+					CachedTokens       int64
+					TotalTokens        int64
+					TotalLatencyMS     int64
+					LatencySampleCount int64
+				}(row))
+			}
+			cursor = end
+		}
+	} else if err := query.Scan(&apiModelRows).Error; err != nil {
 		return nil, nil, fmt.Errorf("load usage analysis api model stats: %w", err)
 	}
 
-	modelsByAPI := make(map[string][]UsageAnalysisModelStatRecord, len(apiRows))
+	normalize := func(value string) string {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			return "unknown"
+		}
+		return trimmed
+	}
+
+	modelsByAPI := make(map[string][]UsageAnalysisModelStatRecord)
+	apiByKey := make(map[string]*UsageAnalysisAPIStatRecord)
+	modelByKey := make(map[string]*UsageAnalysisModelStatRecord)
 	for _, row := range apiModelRows {
-		modelsByAPI[row.APIGroupKey] = append(modelsByAPI[row.APIGroupKey], UsageAnalysisModelStatRecord{
-			Model:              row.Model,
+		apiKey := normalize(row.APIGroupKey)
+		modelName := normalize(row.Model)
+
+		modelStat := UsageAnalysisModelStatRecord{
+			Model:              modelName,
 			TotalRequests:      row.TotalRequests,
 			SuccessCount:       row.SuccessCount,
 			FailureCount:       row.FailureCount,
@@ -299,32 +371,73 @@ func ListUsageAnalysisWithFilter(db *gorm.DB, filter UsageQueryFilter) ([]UsageA
 			TotalTokens:        row.TotalTokens,
 			TotalLatencyMS:     row.TotalLatencyMS,
 			LatencySampleCount: row.LatencySampleCount,
-		})
-	}
-	normalize := func(value string) string {
-		trimmed := strings.TrimSpace(value)
-		if trimmed == "" {
-			return "unknown"
 		}
-		return trimmed
+		modelsByAPI[apiKey] = append(modelsByAPI[apiKey], modelStat)
+
+		apiStat := apiByKey[apiKey]
+		if apiStat == nil {
+			apiStat = &UsageAnalysisAPIStatRecord{APIGroupKey: apiKey, DisplayName: apiKey}
+			apiByKey[apiKey] = apiStat
+		}
+		apiStat.TotalRequests += row.TotalRequests
+		apiStat.SuccessCount += row.SuccessCount
+		apiStat.FailureCount += row.FailureCount
+		apiStat.InputTokens += row.InputTokens
+		apiStat.OutputTokens += row.OutputTokens
+		apiStat.ReasoningTokens += row.ReasoningTokens
+		apiStat.CachedTokens += row.CachedTokens
+		apiStat.TotalTokens += row.TotalTokens
+
+		modelTotals := modelByKey[modelName]
+		if modelTotals == nil {
+			modelTotals = &UsageAnalysisModelStatRecord{Model: modelName}
+			modelByKey[modelName] = modelTotals
+		}
+		modelTotals.TotalRequests += row.TotalRequests
+		modelTotals.SuccessCount += row.SuccessCount
+		modelTotals.FailureCount += row.FailureCount
+		modelTotals.InputTokens += row.InputTokens
+		modelTotals.OutputTokens += row.OutputTokens
+		modelTotals.ReasoningTokens += row.ReasoningTokens
+		modelTotals.CachedTokens += row.CachedTokens
+		modelTotals.TotalTokens += row.TotalTokens
+		modelTotals.TotalLatencyMS += row.TotalLatencyMS
+		modelTotals.LatencySampleCount += row.LatencySampleCount
 	}
 
-	resultAPIs := make([]UsageAnalysisAPIStatRecord, 0, len(apiRows))
-	for _, row := range apiRows {
-		row.APIGroupKey = normalize(row.APIGroupKey)
-		row.DisplayName = row.APIGroupKey
-		models := modelsByAPI[strings.TrimSpace(row.APIGroupKey)]
-		if len(models) == 0 {
-			models = modelsByAPI[row.APIGroupKey]
-		}
-		for index := range models {
-			models[index].Model = normalize(models[index].Model)
-		}
-		row.Models = models
-		resultAPIs = append(resultAPIs, row)
+	resultAPIs := make([]UsageAnalysisAPIStatRecord, 0, len(apiByKey))
+	for _, apiStat := range apiByKey {
+		apiModels := modelsByAPI[apiStat.APIGroupKey]
+		sort.Slice(apiModels, func(i, j int) bool {
+			if apiModels[i].TotalRequests != apiModels[j].TotalRequests {
+				return apiModels[i].TotalRequests > apiModels[j].TotalRequests
+			}
+			return apiModels[i].Model < apiModels[j].Model
+		})
+		apiStat.Models = apiModels
+		resultAPIs = append(resultAPIs, *apiStat)
 	}
-	for index := range modelRows {
-		modelRows[index].Model = normalize(modelRows[index].Model)
+	sort.Slice(resultAPIs, func(i, j int) bool {
+		if resultAPIs[i].TotalRequests != resultAPIs[j].TotalRequests {
+			return resultAPIs[i].TotalRequests > resultAPIs[j].TotalRequests
+		}
+		return resultAPIs[i].APIGroupKey < resultAPIs[j].APIGroupKey
+	})
+
+	modelRows := make([]UsageAnalysisModelStatRecord, 0, len(modelByKey))
+	for _, modelStat := range modelByKey {
+		modelRows = append(modelRows, *modelStat)
+	}
+	sort.Slice(modelRows, func(i, j int) bool {
+		if modelRows[i].TotalRequests != modelRows[j].TotalRequests {
+			return modelRows[i].TotalRequests > modelRows[j].TotalRequests
+		}
+		return modelRows[i].Model < modelRows[j].Model
+	})
+	if ownTransaction {
+		if err := queryDB.Commit().Error; err != nil {
+			return nil, nil, fmt.Errorf("commit usage analysis transaction: %w", err)
+		}
 	}
 
 	return resultAPIs, modelRows, nil
@@ -370,6 +483,15 @@ func BuildUsageOverviewWithFilter(db *gorm.DB, filter UsageQueryFilter) (*UsageO
 
 	windowMinutes := computeWindowMinutes(filter)
 	bucketByDay := shouldBucketUsageOverviewByDay(filter, windowMinutes)
+
+	if db.Dialector != nil && db.Dialector.Name() == "postgres" {
+		aggregated, err := buildUsageOverviewPostgresAggregate(db, filter, pricingByModel, latestHourlyStart, windowMinutes, bucketByDay)
+		if err == nil {
+			return aggregated, nil
+		}
+		logrus.WithError(err).Warn("fallback to streaming usage overview aggregation")
+	}
+
 	overview := newUsageOverviewRecord(windowMinutes, filter)
 
 	hasEvents := false
@@ -388,6 +510,287 @@ func BuildUsageOverviewWithFilter(db *gorm.DB, filter UsageQueryFilter) (*UsageO
 
 	finalizeUsageOverview(overview, false)
 	return overview, nil
+}
+
+type usageOverviewAggregateRow struct {
+	APIGroupKey     sql.NullString
+	Model           sql.NullString
+	LocalDay        sql.NullTime
+	HourUTC         sql.NullTime
+	TotalRequests   int64
+	SuccessCount    int64
+	FailureCount    int64
+	InputTokens     int64
+	OutputTokens    int64
+	ReasoningTokens int64
+	CachedTokens    int64
+	TotalTokens     int64
+	BillableInput   int64
+	BillableOutput  int64
+	BillableCached  int64
+	HasBillable     int
+}
+
+func buildUsageOverviewPostgresAggregate(
+	db *gorm.DB,
+	filter UsageQueryFilter,
+	pricingByModel map[string]models.ModelPriceSetting,
+	latestHourlyStart *time.Time,
+	windowMinutes int64,
+	bucketByDay bool,
+) (*UsageOverviewRecord, error) {
+	tx := db
+	ownTransaction := false
+	if _, alreadyInTransaction := db.Statement.ConnPool.(*sql.Tx); !alreadyInTransaction {
+		tx = db.Begin(&sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if tx.Error != nil {
+			return nil, fmt.Errorf("begin usage overview aggregate transaction: %w", tx.Error)
+		}
+		ownTransaction = true
+		defer func() { _ = tx.Rollback() }()
+	}
+	if err := tx.Exec("SET LOCAL jit = off").Error; err != nil {
+		return nil, fmt.Errorf("disable jit for usage overview aggregate: %w", err)
+	}
+	if err := tx.Exec("SET LOCAL work_mem = '32MB'").Error; err != nil {
+		return nil, fmt.Errorf("raise work_mem for usage overview aggregate: %w", err)
+	}
+	// These scans only need hash aggregation; disabling sort keeps each chunk in bounded memory.
+	if err := tx.Exec("SET LOCAL enable_sort = off").Error; err != nil {
+		return nil, fmt.Errorf("disable sort for usage overview aggregate: %w", err)
+	}
+
+	zone := strings.TrimSpace(time.Local.String())
+	_, offsetSeconds := time.Now().In(time.Local).Zone()
+	wholeHourOffset := offsetSeconds%3600 == 0
+	localDayExpr := "(timestamp AT TIME ZONE ?)::date"
+	zoneArg := any(zone)
+	if zone == "" || zone == "Local" {
+		// "Local" is Go's placeholder, not a valid Postgres time zone name; fall back to the current fixed offset.
+		localDayExpr = "(timestamp AT TIME ZONE (? * interval '1 second'))::date"
+		zoneArg = offsetSeconds
+	}
+
+	// One hash aggregate over (api, model, hour) keeps the scan single-pass; adding local_day is only needed
+	// for half-hour offsets where a UTC hour can span two local dates.
+	subSelect := `api_group_key, model, failed, input_tokens, output_tokens, reasoning_tokens, cached_tokens, total_tokens,
+			date_trunc('hour', timestamp AT TIME ZONE 'UTC') AS hour_utc`
+	groupColumns := "api_group_key, model, hour_utc"
+	var subArgs []any
+	if !wholeHourOffset {
+		subSelect = `api_group_key, model, failed, input_tokens, output_tokens, reasoning_tokens, cached_tokens, total_tokens,
+			` + localDayExpr + ` AS local_day,
+			date_trunc('hour', timestamp AT TIME ZONE 'UTC') AS hour_utc`
+		groupColumns += ", local_day"
+		subArgs = append(subArgs, zoneArg)
+	}
+
+	sub := applyUsageEventsListFilter(tx.Model(&models.UsageEvent{}), filter).Select(subSelect, subArgs...)
+
+	selectClause := strings.Join([]string{
+		"api_group_key",
+		"model",
+		"hour_utc",
+		"COUNT(*) AS total_requests",
+		"SUM(CASE WHEN failed THEN 0 ELSE 1 END) AS success_count",
+		"SUM(CASE WHEN failed THEN 1 ELSE 0 END) AS failure_count",
+		"COALESCE(SUM(input_tokens), 0) AS input_tokens",
+		"COALESCE(SUM(output_tokens), 0) AS output_tokens",
+		"COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens",
+		"COALESCE(SUM(cached_tokens), 0) AS cached_tokens",
+		"COALESCE(SUM(total_tokens), 0) AS total_tokens",
+		"COALESCE(SUM(GREATEST(GREATEST(input_tokens, 0) - GREATEST(cached_tokens, 0), 0)), 0) AS billable_input",
+		"COALESCE(SUM(GREATEST(output_tokens, 0)), 0) AS billable_output",
+		"COALESCE(SUM(GREATEST(cached_tokens, 0)), 0) AS billable_cached",
+		"MAX(CASE WHEN input_tokens > 0 OR output_tokens > 0 OR cached_tokens > 0 THEN 1 ELSE 0 END) AS has_billable",
+	}, ", ")
+	if !wholeHourOffset {
+		selectClause += ", local_day"
+	}
+
+	var rows []usageOverviewAggregateRow
+	unbounded := filter.Range == "all" && filter.StartTime == nil && filter.EndTime == nil
+	if unbounded {
+		var minID, maxID uint
+		if err := tx.Model(&models.UsageEvent{}).Select("COALESCE(MIN(id), 0)").Scan(&minID).Error; err != nil {
+			return nil, fmt.Errorf("load min usage event id: %w", err)
+		}
+		if err := tx.Model(&models.UsageEvent{}).Select("COALESCE(MAX(id), 0)").Scan(&maxID).Error; err != nil {
+			return nil, fmt.Errorf("load max usage event id: %w", err)
+		}
+		// Chunk by primary key so no single statement scans all 4M+ rows and risks the shared instance.
+		const idChunk uint = 500000
+		cursor := uint(0)
+		if minID > 0 {
+			cursor = minID - 1
+		}
+		for cursor < maxID {
+			end := cursor + idChunk
+			if end > maxID {
+				end = maxID
+			}
+			var chunkRows []usageOverviewAggregateRow
+			chunkSub := applyUsageEventsListFilter(tx.Model(&models.UsageEvent{}), filter).
+				Where("id > ? AND id <= ?", cursor, end).
+				Select(subSelect, subArgs...)
+			if err := tx.Table("(?) as s", chunkSub).
+				Select(selectClause).
+				Group(groupColumns).
+				Scan(&chunkRows).Error; err != nil {
+				return nil, fmt.Errorf("aggregate usage overview chunk: %w", err)
+			}
+			rows = append(rows, chunkRows...)
+			cursor = end
+		}
+	} else if err := tx.Table("(?) as s", sub).
+		Select(selectClause).
+		Group(groupColumns).
+		Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("aggregate usage overview: %w", err)
+	}
+
+	overview := newUsageOverviewRecord(windowMinutes, filter)
+	for _, row := range rows {
+		apiKey := normalizeUsageOverviewDimension(row.APIGroupKey.String)
+		modelName := normalizeUsageOverviewDimension(row.Model.String)
+
+		apiSnapshot := overview.Usage.APIs[apiKey]
+		if apiSnapshot.Models == nil {
+			apiSnapshot.Models = map[string]cpa.ModelSnapshot{}
+		}
+		modelSnapshot := apiSnapshot.Models[modelName]
+		modelSnapshot.TotalRequests += row.TotalRequests
+		modelSnapshot.TotalTokens += row.TotalTokens
+		modelSnapshot.SuccessCount += row.SuccessCount
+		modelSnapshot.FailureCount += row.FailureCount
+		apiSnapshot.Models[modelName] = modelSnapshot
+		apiSnapshot.TotalRequests += row.TotalRequests
+		apiSnapshot.TotalTokens += row.TotalTokens
+		apiSnapshot.SuccessCount += row.SuccessCount
+		apiSnapshot.FailureCount += row.FailureCount
+		overview.Usage.APIs[apiKey] = apiSnapshot
+		overview.Usage.TotalRequests += row.TotalRequests
+		overview.Usage.TotalTokens += row.TotalTokens
+		overview.Usage.SuccessCount += row.SuccessCount
+		overview.Usage.FailureCount += row.FailureCount
+		overview.Summary.CachedTokens += row.CachedTokens
+		overview.Summary.ReasoningTokens += row.ReasoningTokens
+
+		pricing, ok := pricingByModel[strings.TrimSpace(row.Model.String)]
+		if !ok && row.HasBillable == 1 {
+			overview.Summary.CostAvailable = false
+		}
+		cost := calculateUsageOverviewAggregateCost(row, pricing)
+		overview.Summary.TotalCost += cost
+
+		dayKey := row.HourUTC.Time.In(time.Local).Format("2006-01-02")
+		if row.LocalDay.Valid {
+			dayKey = row.LocalDay.Time.Format("2006-01-02")
+		}
+		overview.Usage.RequestsByDay[dayKey] += row.TotalRequests
+		overview.Usage.TokensByDay[dayKey] += row.TotalTokens
+		addUsageOverviewAggregateSeries(&overview.DailySeries, row, modelName, dayKey, 24*60, cost)
+		if bucketByDay {
+			addUsageOverviewAggregateSeries(&overview.Series, row, modelName, dayKey, 24*60, cost)
+		}
+
+		hourKey := row.HourUTC.Time.UTC().Format("2006-01-02T15:00:00Z")
+		overview.Usage.RequestsByHour[hourKey] += row.TotalRequests
+		overview.Usage.TokensByHour[hourKey] += row.TotalTokens
+		if !bucketByDay {
+			addUsageOverviewAggregateSeries(&overview.Series, row, modelName, hourKey, 60, cost)
+		}
+		if latestHourlyStart == nil || !row.HourUTC.Time.UTC().Before(*latestHourlyStart) {
+			addUsageOverviewAggregateSeries(&overview.HourlySeries, row, modelName, hourKey, 60, cost)
+		}
+	}
+
+	if len(overview.Health.BlockDetails) > 0 {
+		healthStart := overview.Health.WindowStart
+		healthEnd := overview.Health.WindowEnd
+		span := overview.Health.BlockDetails[0].EndTime.Sub(healthStart)
+		if span > 0 && healthEnd.After(healthStart) {
+			type healthAggregateRow struct {
+				BucketStart time.Time
+				Success     int64
+				Failure     int64
+			}
+			var healthRows []healthAggregateRow
+			healthQuery := applyUsageEventsListFilter(tx.Model(&models.UsageEvent{}), filter).
+				Where("timestamp >= ? AND timestamp < ?", healthStart, healthEnd).
+				Select(
+					"date_bin(make_interval(secs => ?), timestamp, ?::timestamptz) AS bucket_start, COUNT(*) FILTER (WHERE NOT failed) AS success, COUNT(*) FILTER (WHERE failed) AS failure",
+					span.Seconds(), healthStart,
+				).
+				Group("bucket_start")
+			if err := healthQuery.Scan(&healthRows).Error; err != nil {
+				return nil, fmt.Errorf("aggregate usage overview health: %w", err)
+			}
+			for _, row := range healthRows {
+				offset := row.BucketStart.Sub(healthStart)
+				if offset < 0 {
+					continue
+				}
+				index := int(offset / span)
+				if index >= len(overview.Health.BlockDetails) {
+					continue
+				}
+				block := &overview.Health.BlockDetails[index]
+				block.Success = row.Success
+				block.Failure = row.Failure
+				if total := block.Success + block.Failure; total > 0 {
+					block.Rate = float64(block.Success) / float64(total)
+				}
+			}
+		}
+	}
+
+	overview.Health.TotalSuccess = overview.Usage.SuccessCount
+	overview.Health.TotalFailure = overview.Usage.FailureCount
+	finalizeUsageOverview(overview, false)
+	if ownTransaction {
+		if err := tx.Commit().Error; err != nil {
+			return nil, fmt.Errorf("commit usage overview aggregate transaction: %w", err)
+		}
+	}
+	return overview, nil
+}
+
+func calculateUsageOverviewAggregateCost(row usageOverviewAggregateRow, pricing models.ModelPriceSetting) float64 {
+	return (float64(row.BillableInput)/1_000_000.0)*pricing.PromptPricePer1M +
+		(float64(row.BillableOutput)/1_000_000.0)*pricing.CompletionPricePer1M +
+		(float64(row.BillableCached)/1_000_000.0)*pricing.CachePricePer1M
+}
+
+func addUsageOverviewAggregateSeries(series *UsageOverviewSeriesRecord, row usageOverviewAggregateRow, modelName string, bucketKey string, bucketMinutes int64, cost float64) {
+	addUsageOverviewAggregateSeriesValues(series, modelName, bucketKey, bucketMinutes, row.TotalRequests, row.InputTokens, row.OutputTokens, row.ReasoningTokens, row.CachedTokens, row.TotalTokens, cost)
+}
+
+func addUsageOverviewAggregateSeriesValues(series *UsageOverviewSeriesRecord, modelName string, bucketKey string, bucketMinutes int64, requests, inputTokens, outputTokens, reasoningTokens, cachedTokens, totalTokens int64, cost float64) {
+	series.Requests[bucketKey] += requests
+	series.Tokens[bucketKey] += totalTokens
+	series.Cost[bucketKey] += cost
+	series.InputTokens[bucketKey] += inputTokens
+	series.OutputTokens[bucketKey] += outputTokens
+	series.CachedTokens[bucketKey] += cachedTokens
+	series.ReasoningTokens[bucketKey] += reasoningTokens
+	series.RPM[bucketKey] = float64(series.Requests[bucketKey]) / float64(bucketMinutes)
+	series.TPM[bucketKey] = float64(series.Tokens[bucketKey]) / float64(bucketMinutes)
+
+	modelSeries := series.Models[modelName]
+	if modelSeries.Requests == nil {
+		modelSeries = newUsageOverviewSeriesRecord()
+	}
+	modelSeries.Requests[bucketKey] += requests
+	modelSeries.Tokens[bucketKey] += totalTokens
+	modelSeries.Cost[bucketKey] += cost
+	modelSeries.InputTokens[bucketKey] += inputTokens
+	modelSeries.OutputTokens[bucketKey] += outputTokens
+	modelSeries.CachedTokens[bucketKey] += cachedTokens
+	modelSeries.ReasoningTokens[bucketKey] += reasoningTokens
+	modelSeries.RPM[bucketKey] = float64(modelSeries.Requests[bucketKey]) / float64(bucketMinutes)
+	modelSeries.TPM[bucketKey] = float64(modelSeries.Tokens[bucketKey]) / float64(bucketMinutes)
+	series.Models[modelName] = modelSeries
 }
 
 func newUsageOverviewRecord(windowMinutes int64, filter UsageQueryFilter) *UsageOverviewRecord {
