@@ -297,8 +297,8 @@ func (s *usageService) loadUsageEventFilterOptionsFromRepository(ctx context.Con
 	return &UsageEventFilterOptions{Models: options.Models, Sources: options.Sources}, nil
 }
 
-func (s *usageService) ListUsageCredentialStats(_ context.Context, filter UsageFilter) ([]UsageCredentialStat, error) {
-	rows, err := repository.ListUsageCredentialStatsWithFilter(s.db, repository.UsageQueryFilter{
+func (s *usageService) ListUsageCredentialStats(ctx context.Context, filter UsageFilter) ([]UsageCredentialStat, error) {
+	rows, err := repository.ListUsageCredentialStatsWithFilter(dbWithContext(s.db, ctx), repository.UsageQueryFilter{
 		StartTime: filter.StartTime,
 		EndTime:   filter.EndTime,
 	})

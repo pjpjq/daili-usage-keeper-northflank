@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearStoredToken,
+  fetchUsageCredentials,
   fetchUsageEventFilterOptions,
   fetchUsageEvents,
   fetchUsageIdentities,
@@ -119,6 +120,38 @@ describe('fetchUsageEvents', () => {
     expect(typeof response.identities[0].auth_type).toBe('number');
     expect(parsed.pathname).toBe('/api/v1/usage/identities');
     expect(parsed.search).toBe('');
+    expect(init).toMatchObject({ credentials: 'include', signal });
+  });
+
+  it('passes time range params when loading usage credentials', async () => {
+    vi.stubGlobal('window', { __APP_BASE_PATH__: undefined });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        credentials: [
+          {
+            source: 'openminds.one',
+            source_type: 'codex',
+            source_key: 'provider:1',
+            success_count: 10,
+            failure_count: 2,
+            total_count: 12,
+          },
+        ],
+      }),
+    } as Response);
+    const signal = new AbortController().signal;
+
+    const response = await fetchUsageCredentials('custom', '2026-12-15', '2026-12-16', signal);
+
+    const [url, init] = fetchMock.mock.calls[0];
+    const parsed = new URL(String(url), 'http://localhost');
+
+    expect(response.credentials[0].source).toBe('openminds.one');
+    expect(parsed.pathname).toBe('/api/v1/usage/credentials');
+    expect(parsed.searchParams.get('range')).toBe('custom');
+    expect(parsed.searchParams.get('start')).toBe('2026-12-15');
+    expect(parsed.searchParams.get('end')).toBe('2026-12-16');
     expect(init).toMatchObject({ credentials: 'include', signal });
   });
 

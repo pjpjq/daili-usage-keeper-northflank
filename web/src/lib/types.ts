@@ -198,6 +198,19 @@ export interface UsageIdentitiesResponse {
   identities: UsageIdentity[]
 }
 
+export interface UsageCredential {
+  source: string
+  source_type?: string
+  source_key?: string
+  success_count: number
+  failure_count: number
+  total_count: number
+}
+
+export interface UsageCredentialsResponse {
+  credentials: UsageCredential[]
+}
+
 export interface UsageAnalysisModel {
   model: string
   total_requests: number

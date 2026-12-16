@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -291,6 +292,105 @@ func TestUsageCredentialsReturnsAggregatedRows(t *testing.T) {
 	}
 	if provider.lastFilter.StartTime == nil || provider.lastFilter.EndTime == nil {
 		t.Fatalf("expected resolved time bounds in filter, got %+v", provider.lastFilter)
+	}
+}
+
+func TestUsageCredentialsRangeAllUsesPreAggregatedIdentities(t *testing.T) {
+	provider := &usageEventsStub{}
+	identities := usageIdentitiesStub{items: []models.UsageIdentity{
+		{
+			ID:            1,
+			Name:          "low@example.com",
+			AuthType:      models.UsageIdentityAuthTypeAuthFile,
+			AuthTypeName:  "oauth",
+			Identity:      "auth-low",
+			Type:          "antigravity",
+			Provider:      "antigravity",
+			TotalRequests: 5,
+			SuccessCount:  4,
+			FailureCount:  1,
+		},
+		{
+			ID:            2,
+			Name:          "sk-secret-prefix",
+			AuthType:      models.UsageIdentityAuthTypeAIProvider,
+			AuthTypeName:  "apikey",
+			Identity:      "sk-secret-raw-key",
+			Type:          "openai",
+			Provider:      "OpenAI Mirror",
+			TotalRequests: 12,
+			SuccessCount:  10,
+			FailureCount:  2,
+		},
+		{
+			ID:            3,
+			Name:          "unused@example.com",
+			AuthType:      models.UsageIdentityAuthTypeAuthFile,
+			AuthTypeName:  "oauth",
+			Identity:      "auth-zero",
+			Type:          "codex",
+			TotalRequests: 0,
+		},
+	}}
+	router := NewRouter(nil, nil, provider, nil, AuthConfig{}, nil, "", identities)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/usage/credentials?range=all", nil)
+	resp := httptest.NewRecorder()
+
+	router.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", resp.Code, resp.Body.String())
+	}
+	if provider.credentialsCalls != 0 {
+		t.Fatalf("expected range=all to serve from pre-aggregated usage_identities without scanning usage_events, got %d calls", provider.credentialsCalls)
+	}
+	body := resp.Body.String()
+	if contains(body, "sk-secret-raw-key") || contains(body, "sk-secret-prefix") || contains(body, "unused@example.com") {
+		t.Fatalf("expected raw secrets and zero-request identities to be excluded: %s", body)
+	}
+	firstIdx := strings.Index(body, `"source":"OpenAI Mirror"`)
+	secondIdx := strings.Index(body, `"source":"low@example.com"`)
+	if firstIdx < 0 || secondIdx < 0 || firstIdx >= secondIdx {
+		t.Fatalf("expected credentials sorted by total_count desc, got %s", body)
+	}
+}
+
+func TestUsageCredentialsRangeTodayQueriesFilteredStatsAndSortsByTotal(t *testing.T) {
+	provider := &usageEventsStub{credentialStats: []service.UsageCredentialStat{
+		{Source: "sk-second-key", AuthIndex: "2", Failed: false, RequestCount: 6},
+		{Source: "sk-first-key", AuthIndex: "1", Failed: false, RequestCount: 5},
+		{Source: "sk-first-key", AuthIndex: "1", Failed: true, RequestCount: 4},
+	}}
+	identities := usageIdentitiesStub{items: []models.UsageIdentity{
+		{ID: 1, Name: "First Provider", AuthType: models.UsageIdentityAuthTypeAIProvider, AuthTypeName: "apikey", Identity: "sk-first-key", Type: "openai", Provider: "First Provider", TotalRequests: 1000, SuccessCount: 900, FailureCount: 100},
+		{ID: 2, Name: "Second Provider", AuthType: models.UsageIdentityAuthTypeAIProvider, AuthTypeName: "apikey", Identity: "sk-second-key", Type: "openai", Provider: "Second Provider", TotalRequests: 5000, SuccessCount: 5000},
+	}}
+	router := NewRouter(nil, nil, provider, nil, AuthConfig{}, nil, "", identities)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/usage/credentials?range=today", nil)
+	resp := httptest.NewRecorder()
+
+	router.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", resp.Code, resp.Body.String())
+	}
+	if provider.credentialsCalls != 1 {
+		t.Fatalf("expected range=today to query ListUsageCredentialStats once, got %d", provider.credentialsCalls)
+	}
+	if provider.lastFilter.Range != "today" || provider.lastFilter.StartTime == nil || provider.lastFilter.EndTime == nil {
+		t.Fatalf("expected today filter with resolved time bounds, got %+v", provider.lastFilter)
+	}
+	body := resp.Body.String()
+	if contains(body, "1000") || contains(body, "5000") {
+		t.Fatalf("expected filtered counts rather than all-time identity totals, got %s", body)
+	}
+	firstIdx := strings.Index(body, `"source":"First Provider"`)
+	secondIdx := strings.Index(body, `"source":"Second Provider"`)
+	if firstIdx < 0 || secondIdx < 0 || firstIdx >= secondIdx {
+		t.Fatalf("expected combined total_count=9 to sort ahead of total_count=6, got %s", body)
+	}
+	if !contains(body, `"success_count":5,"failure_count":4,"total_count":9`) {
+		t.Fatalf("expected combined success/failure counts for First Provider, got %s", body)
 	}
 }
 
