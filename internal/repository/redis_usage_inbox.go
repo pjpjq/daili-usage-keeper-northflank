@@ -95,7 +95,7 @@ func MarkRedisUsageInboxBatchProcessed(db *gorm.DB, updates []RedisInboxProcesse
 				if index > 0 {
 					builder.WriteString(", ")
 				}
-				builder.WriteString("(?, ?)")
+				builder.WriteString("(?::bigint, ?::text)")
 				args = append(args, update.ID, update.EventKey)
 			}
 			builder.WriteString(") AS u(id, event_key) WHERE i.id = u.id")
