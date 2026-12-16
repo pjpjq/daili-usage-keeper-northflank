@@ -2,7 +2,6 @@ package repository
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 
 	"cpa-usage-keeper/internal/models"
@@ -21,30 +20,11 @@ func ListUsedModels(db *gorm.DB) ([]string, error) {
 		return nil, fmt.Errorf("database is nil")
 	}
 
-	var modelsList []string
-	if err := db.Model(&models.UsageEvent{}).
-		Distinct().
-		Where("trim(model) <> ''").
-		Order("model asc").
-		Pluck("model", &modelsList).Error; err != nil {
+	modelsList, err := listUsageEventFacetValues(db, UsageQueryFilter{}, "model")
+	if err != nil {
 		return nil, fmt.Errorf("list used models: %w", err)
 	}
-
-	cleaned := make([]string, 0, len(modelsList))
-	seen := make(map[string]struct{}, len(modelsList))
-	for _, model := range modelsList {
-		trimmed := strings.TrimSpace(model)
-		if trimmed == "" {
-			continue
-		}
-		if _, ok := seen[trimmed]; ok {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		cleaned = append(cleaned, trimmed)
-	}
-	sort.Strings(cleaned)
-	return cleaned, nil
+	return modelsList, nil
 }
 
 func ListModelPriceSettings(db *gorm.DB) ([]models.ModelPriceSetting, error) {

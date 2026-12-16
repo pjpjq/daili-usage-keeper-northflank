@@ -192,6 +192,34 @@ func TestListUsageEventFilterOptionsWithFilterReturnsStableOptions(t *testing.T)
 	}
 }
 
+func TestListUsageEventFacetValuesTrimsDedupsAndRejectsUnsupportedColumn(t *testing.T) {
+	db, err := OpenDatabase(config.Config{SQLitePath: filepath.Join(t.TempDir(), "usage-events-facet-norm.db")})
+	if err != nil {
+		t.Fatalf("OpenDatabase returned error: %v", err)
+	}
+	closeTestDatabase(t, db)
+	events := []models.UsageEvent{
+		{EventKey: "e1", Model: " gpt-5 ", Timestamp: time.Date(2026, 4, 16, 9, 0, 0, 0, time.UTC)},
+		{EventKey: "e2", Model: "gpt-5", Timestamp: time.Date(2026, 4, 16, 10, 0, 0, 0, time.UTC)},
+		{EventKey: "e3", Model: "   ", Timestamp: time.Date(2026, 4, 16, 11, 0, 0, 0, time.UTC)},
+		{EventKey: "e4", Model: "claude-sonnet", Timestamp: time.Date(2026, 4, 16, 12, 0, 0, 0, time.UTC)},
+	}
+	if _, _, err := InsertUsageEvents(db, events); err != nil {
+		t.Fatalf("InsertUsageEvents returned error: %v", err)
+	}
+
+	got, err := listUsageEventFacetValues(db, UsageQueryFilter{}, "model")
+	if err != nil {
+		t.Fatalf("listUsageEventFacetValues returned error: %v", err)
+	}
+	if len(got) != 2 || got[0] != "claude-sonnet" || got[1] != "gpt-5" {
+		t.Fatalf("expected trimmed deduplicated sorted models, got %+v", got)
+	}
+	if _, err := listUsageEventFacetValues(db, UsageQueryFilter{}, "invalid_col"); err == nil {
+		t.Fatal("expected error for unsupported facet column")
+	}
+}
+
 func TestListUsageAnalysisWithFilterAggregatesApisAndModels(t *testing.T) {
 	db, err := OpenDatabase(config.Config{SQLitePath: filepath.Join(t.TempDir(), "usage-analysis.db")})
 	if err != nil {

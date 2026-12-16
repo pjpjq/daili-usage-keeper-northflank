@@ -11,10 +11,12 @@ import (
 )
 
 type usageService struct {
-	db               *gorm.DB
-	overviewAllCache usageOverviewCache
-	buildOverview    func(UsageFilter) (*UsageOverviewSnapshot, error)
-	now              func() time.Time
+	db                 *gorm.DB
+	overviewAllCache   usageOverviewCache
+	filterOptionsCache usageEventFilterOptionsCache
+	buildOverview      func(UsageFilter) (*UsageOverviewSnapshot, error)
+	loadFilterOptions  func(context.Context, UsageFilter) (*UsageEventFilterOptions, error)
+	now                func() time.Time
 }
 
 const usageOverviewCacheTTL = 60 * time.Second
@@ -27,10 +29,26 @@ type usageOverviewCache struct {
 	ready       chan struct{}
 }
 
+type usageEventFilterOptionsCache struct {
+	mu          sync.Mutex
+	value       *UsageEventFilterOptions
+	refreshedAt time.Time
+	refreshing  bool
+	ready       chan struct{}
+}
+
 func NewUsageService(db *gorm.DB) UsageProvider {
 	service := &usageService{db: db, now: time.Now}
 	service.buildOverview = service.buildUsageOverviewFromRepository
+	service.loadFilterOptions = service.loadUsageEventFilterOptionsFromRepository
 	return service
+}
+
+func dbWithContext(db *gorm.DB, ctx context.Context) *gorm.DB {
+	if db == nil || ctx == nil {
+		return db
+	}
+	return db.WithContext(ctx)
 }
 
 func (s *usageService) GetUsageWithFilter(_ context.Context, filter UsageFilter) (*cpa.StatisticsSnapshot, error) {
@@ -175,8 +193,8 @@ func mapUsageOverviewSeries(series repository.UsageOverviewSeriesRecord) UsageOv
 	}
 }
 
-func (s *usageService) ListUsageEvents(_ context.Context, filter UsageFilter) (*UsageEventsPage, error) {
-	page, err := repository.ListUsageEventsWithFilter(s.db, repository.UsageQueryFilter{
+func (s *usageService) ListUsageEvents(ctx context.Context, filter UsageFilter) (*UsageEventsPage, error) {
+	page, err := repository.ListUsageEventsWithFilter(dbWithContext(s.db, ctx), repository.UsageQueryFilter{
 		StartTime: filter.StartTime,
 		EndTime:   filter.EndTime,
 		Limit:     filter.Limit,
@@ -216,8 +234,59 @@ func (s *usageService) ListUsageEvents(_ context.Context, filter UsageFilter) (*
 	return &UsageEventsPage{Events: result, Models: page.Models, Sources: page.Sources, TotalCount: page.TotalCount, Page: page.Page, PageSize: page.PageSize, TotalPages: page.TotalPages}, nil
 }
 
-func (s *usageService) ListUsageEventFilterOptions(_ context.Context, filter UsageFilter) (*UsageEventFilterOptions, error) {
-	options, err := repository.ListUsageEventFilterOptionsWithFilter(s.db, repository.UsageQueryFilter{
+func (s *usageService) ListUsageEventFilterOptions(ctx context.Context, filter UsageFilter) (*UsageEventFilterOptions, error) {
+	loader := s.loadFilterOptions
+	if loader == nil {
+		loader = s.loadUsageEventFilterOptionsFromRepository
+	}
+	if filter.StartTime != nil || filter.EndTime != nil {
+		return loader(ctx, filter)
+	}
+
+	cache := &s.filterOptionsCache
+	cache.mu.Lock()
+	for {
+		if cache.value != nil && s.now().Before(cache.refreshedAt.Add(usageOverviewCacheTTL)) {
+			value := cache.value
+			cache.mu.Unlock()
+			return value, nil
+		}
+		if cache.refreshing {
+			ready := cache.ready
+			cache.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-ready:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-ready
+			}
+			cache.mu.Lock()
+			continue
+		}
+
+		cache.refreshing = true
+		cache.ready = make(chan struct{})
+		cache.mu.Unlock()
+
+		value, err := loader(ctx, filter)
+		cache.mu.Lock()
+		if err == nil {
+			cache.value = value
+			cache.refreshedAt = s.now()
+		}
+		cache.refreshing = false
+		close(cache.ready)
+		cache.ready = nil
+		cache.mu.Unlock()
+		return value, err
+	}
+}
+
+func (s *usageService) loadUsageEventFilterOptionsFromRepository(ctx context.Context, filter UsageFilter) (*UsageEventFilterOptions, error) {
+	options, err := repository.ListUsageEventFilterOptionsWithFilter(dbWithContext(s.db, ctx), repository.UsageQueryFilter{
 		StartTime: filter.StartTime,
 		EndTime:   filter.EndTime,
 	})

@@ -725,8 +725,6 @@ export function UsagePage({ onAuthRequired }: { onAuthRequired?: () => void }) {
         return;
       }
       if (eventsFilterOptionsRequestControllerRef.current === controller) {
-        setEventsModelOptions([]);
-        setEventsSourceOptions([]);
         loadedEventsFilterOptionsKeyRef.current = '';
       }
       if (error instanceof ApiError && error.status === 401) {
@@ -858,8 +856,8 @@ export function UsagePage({ onAuthRequired }: { onAuthRequired?: () => void }) {
 
   const refreshActiveTab = useCallback(async () => {
     if (activeTab === 'events') {
-      await loadEventFilterOptions();
-      await loadEvents();
+      loadedEventsFilterOptionsKeyRef.current = '';
+      await Promise.all([loadEventFilterOptions(), loadEvents()]);
       return;
     }
     if (activeTab === 'credentials') {
@@ -922,22 +920,30 @@ export function UsagePage({ onAuthRequired }: { onAuthRequired?: () => void }) {
 
   useEffect(() => {
     if (activeTab !== 'events') {
-      eventsRequestControllerRef.current?.abort();
-      eventsRequestControllerRef.current = null;
       eventsFilterOptionsRequestControllerRef.current?.abort();
       eventsFilterOptionsRequestControllerRef.current = null;
-      setEventsLoading(false);
       return;
     }
     void loadEventFilterOptions();
+    return () => {
+      eventsFilterOptionsRequestControllerRef.current?.abort();
+      eventsFilterOptionsRequestControllerRef.current = null;
+    };
+  }, [activeTab, loadEventFilterOptions]);
+
+  useEffect(() => {
+    if (activeTab !== 'events') {
+      eventsRequestControllerRef.current?.abort();
+      eventsRequestControllerRef.current = null;
+      setEventsLoading(false);
+      return;
+    }
     void loadEvents();
     return () => {
       eventsRequestControllerRef.current?.abort();
       eventsRequestControllerRef.current = null;
-      eventsFilterOptionsRequestControllerRef.current?.abort();
-      eventsFilterOptionsRequestControllerRef.current = null;
     };
-  }, [activeTab, loadEventFilterOptions, loadEvents]);
+  }, [activeTab, loadEvents]);
 
   useEffect(() => {
     if (activeTab !== 'credentials') {

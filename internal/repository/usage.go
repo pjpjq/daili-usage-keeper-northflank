@@ -28,14 +28,6 @@ func ListUsageEventsWithFilter(db *gorm.DB, filter UsageQueryFilter) (*UsageEven
 	if err := baseQuery.Count(&totalCount).Error; err != nil {
 		return nil, fmt.Errorf("count usage events: %w", err)
 	}
-	modelFacets, err := listUsageEventFacetValues(db, filter, "model")
-	if err != nil {
-		return nil, err
-	}
-	sources, err := listUsageEventFacetValues(db, filter, "source")
-	if err != nil {
-		return nil, err
-	}
 
 	page := filter.Page
 	if page <= 0 {
@@ -88,7 +80,7 @@ func ListUsageEventsWithFilter(db *gorm.DB, filter UsageQueryFilter) (*UsageEven
 	if totalCount > 0 {
 		totalPages = int((totalCount + int64(pageSize) - 1) / int64(pageSize))
 	}
-	return &UsageEventsPageRecord{Events: rows, Models: modelFacets, Sources: sources, TotalCount: totalCount, Page: page, PageSize: pageSize, TotalPages: totalPages}, nil
+	return &UsageEventsPageRecord{Events: rows, Models: []string{}, Sources: []string{}, TotalCount: totalCount, Page: page, PageSize: pageSize, TotalPages: totalPages}, nil
 }
 
 func ListUsageEventFilterOptionsWithFilter(db *gorm.DB, filter UsageQueryFilter) (*UsageEventFilterOptionsRecord, error) {
@@ -107,12 +99,47 @@ func ListUsageEventFilterOptionsWithFilter(db *gorm.DB, filter UsageQueryFilter)
 }
 
 func listUsageEventFacetValues(db *gorm.DB, filter UsageQueryFilter, column string) ([]string, error) {
-	query := applyUsageEventTimeFilter(db.Model(&models.UsageEvent{}), filter)
+	if column != "model" && column != "source" {
+		return nil, fmt.Errorf("unsupported usage event facet column: %s", column)
+	}
 	var values []string
-	if err := query.Select("DISTINCT TRIM("+column+")").Where("TRIM("+column+") <> ''").Order("TRIM("+column+") ASC").Pluck(column, &values).Error; err != nil {
+	if filter.StartTime == nil && filter.EndTime == nil && db.Dialector != nil && db.Dialector.Name() == "postgres" {
+		// Use a recursive loose index scan on idx_usage_events_<column> instead of scanning the full table.
+		rawSQL := fmt.Sprintf(`WITH RECURSIVE t AS (
+			(SELECT %s AS val FROM usage_events WHERE %s > '' ORDER BY %s ASC LIMIT 1)
+			UNION ALL
+			SELECT (SELECT %s FROM usage_events WHERE %s > t.val ORDER BY %s ASC LIMIT 1)
+			FROM t WHERE t.val IS NOT NULL
+		)
+		SELECT val FROM t WHERE val IS NOT NULL`, column, column, column, column, column, column)
+		if err := db.Raw(rawSQL).Scan(&values).Error; err != nil {
+			return nil, fmt.Errorf("load usage event %s facets: %w", column, err)
+		}
+		return normalizeFacetValues(values), nil
+	}
+	query := applyUsageEventTimeFilter(db.Model(&models.UsageEvent{}), filter)
+	if err := query.Distinct(column).Where(column+" <> ''").Order(column+" ASC").Pluck(column, &values).Error; err != nil {
 		return nil, fmt.Errorf("load usage event %s facets: %w", column, err)
 	}
-	return values, nil
+	return normalizeFacetValues(values), nil
+}
+
+func normalizeFacetValues(raw []string) []string {
+	cleaned := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, value := range raw {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		cleaned = append(cleaned, trimmed)
+	}
+	sort.Strings(cleaned)
+	return cleaned
 }
 
 func applyUsageEventTimeFilter(query *gorm.DB, filter UsageQueryFilter) *gorm.DB {
@@ -128,7 +155,7 @@ func applyUsageEventTimeFilter(query *gorm.DB, filter UsageQueryFilter) *gorm.DB
 func applyUsageEventsListFilter(query *gorm.DB, filter UsageQueryFilter) *gorm.DB {
 	query = applyUsageEventTimeFilter(query, filter)
 	if model := strings.TrimSpace(filter.Model); model != "" {
-		query = query.Where("TRIM(model) = ?", model)
+		query = query.Where("model = ?", model)
 	}
 	if authType := strings.TrimSpace(filter.AuthType); authType != "" {
 		query = query.Where("TRIM(auth_type) = ?", authType)
@@ -138,12 +165,12 @@ func applyUsageEventsListFilter(query *gorm.DB, filter UsageQueryFilter) *gorm.D
 	}
 	if source := strings.TrimSpace(filter.Source); source != "" {
 		if authIndex := strings.TrimSpace(filter.AuthIndex); authIndex != "" && strings.TrimSpace(filter.AuthType) == "oauth" {
-			query = query.Where("(TRIM(auth_index) = ? OR TRIM(source) = ?)", authIndex, source)
+			query = query.Where("(auth_index = ? OR source = ?)", authIndex, source)
 		} else {
-			query = query.Where("TRIM(source) = ?", source)
+			query = query.Where("source = ?", source)
 		}
 	} else if authIndex := strings.TrimSpace(filter.AuthIndex); authIndex != "" {
-		query = query.Where("TRIM(auth_index) = ?", authIndex)
+		query = query.Where("auth_index = ?", authIndex)
 	}
 	switch strings.TrimSpace(filter.Result) {
 	case "success":

@@ -149,6 +149,76 @@ func TestUsageOverviewAllCacheOnlyCachesUnboundedAllRange(t *testing.T) {
 	}
 }
 
+func TestUsageEventFilterOptionsCacheSharesInFlightAndExpiresByTTL(t *testing.T) {
+	now := time.Date(2026, 7, 22, 0, 0, 0, 0, time.UTC)
+	var loads atomic.Int32
+	loadStarted := make(chan struct{})
+	releaseLoad := make(chan struct{})
+	var startedOnce sync.Once
+	provider := &usageService{
+		now: func() time.Time { return now },
+		loadFilterOptions: func(_ context.Context, _ UsageFilter) (*UsageEventFilterOptions, error) {
+			n := loads.Add(1)
+			if n == 1 {
+				startedOnce.Do(func() { close(loadStarted) })
+				<-releaseLoad
+			}
+			return &UsageEventFilterOptions{Models: []string{"m1", "m2"}}, nil
+		},
+	}
+
+	const callers = 8
+	start := make(chan struct{})
+	errs := make(chan error, callers)
+	for range callers {
+		go func() {
+			<-start
+			opts, err := provider.ListUsageEventFilterOptions(context.Background(), UsageFilter{})
+			if err == nil && len(opts.Models) != 2 {
+				t.Errorf("unexpected models: %+v", opts.Models)
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	<-loadStarted
+	close(releaseLoad)
+	for range callers {
+		if err := <-errs; err != nil {
+			t.Fatalf("ListUsageEventFilterOptions returned error: %v", err)
+		}
+	}
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("expected concurrent callers to share one load, got %d", got)
+	}
+
+	// Within TTL: hits cache.
+	if _, err := provider.ListUsageEventFilterOptions(context.Background(), UsageFilter{}); err != nil {
+		t.Fatalf("cached call returned error: %v", err)
+	}
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("expected cache hit within TTL, got %d loads", got)
+	}
+
+	// Time-bounded query bypasses cache.
+	bound := now.Add(-time.Hour)
+	if _, err := provider.ListUsageEventFilterOptions(context.Background(), UsageFilter{StartTime: &bound}); err != nil {
+		t.Fatalf("bounded call returned error: %v", err)
+	}
+	if got := loads.Load(); got != 2 {
+		t.Fatalf("expected bounded call to bypass cache, got %d loads", got)
+	}
+
+	// Past TTL: refreshes once.
+	now = now.Add(usageOverviewCacheTTL + time.Second)
+	if _, err := provider.ListUsageEventFilterOptions(context.Background(), UsageFilter{}); err != nil {
+		t.Fatalf("expired call returned error: %v", err)
+	}
+	if got := loads.Load(); got != 3 {
+		t.Fatalf("expected refresh after TTL expiry, got %d loads", got)
+	}
+}
+
 func usageOverviewCacheTestSnapshot(requestCount int32) *UsageOverviewSnapshot {
 	return &UsageOverviewSnapshot{Summary: UsageOverviewSummary{RequestCount: int64(requestCount)}}
 }
