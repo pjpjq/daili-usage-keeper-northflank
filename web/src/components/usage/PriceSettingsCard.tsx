@@ -172,6 +172,9 @@ export function PriceSettingsCard({
                     options={options}
                     onChange={handleModelSelect}
                     placeholder={t('usage_stats.model_price_select_placeholder')}
+                    searchable
+                    searchPlaceholder={t('usage_stats.search_model_placeholder')}
+                    emptyText={t('usage_stats.no_matching_models')}
                   />
                 </div>
                 <div className={styles.formField}>

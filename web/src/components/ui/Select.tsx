@@ -32,20 +32,39 @@ interface SelectProps {
   ariaDescribedBy?: string;
   fullWidth?: boolean;
   id?: string;
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  emptyText?: string;
 }
 
 const VIEWPORT_MARGIN = 8;
 const DROPDOWN_OFFSET = 6;
 const DROPDOWN_MAX_HEIGHT = 240;
+const SEARCHABLE_DROPDOWN_MAX_HEIGHT = 300;
+const SEARCHABLE_DROPDOWN_MIN_WIDTH = 260;
 const DROPDOWN_Z_INDEX = 2010;
 
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
 
-const resolveDropdownStyle = (element: HTMLElement): CSSProperties => {
+export const filterSelectOptions = (
+  options: ReadonlyArray<SelectOption>,
+  query: string
+): ReadonlyArray<SelectOption> => {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return options;
+  return options.filter((option) => {
+    const haystack = `${option.label} ${option.value}`.toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  });
+};
+
+const resolveDropdownStyle = (element: HTMLElement, searchable: boolean): CSSProperties => {
   const rect = element.getBoundingClientRect();
   const viewportWidth = window.innerWidth;
   const viewportHeight = window.innerHeight;
-  const width = Math.min(rect.width, Math.max(0, viewportWidth - VIEWPORT_MARGIN * 2));
+  const targetWidth = searchable ? Math.max(rect.width, SEARCHABLE_DROPDOWN_MIN_WIDTH) : rect.width;
+  const maxDropdownHeight = searchable ? SEARCHABLE_DROPDOWN_MAX_HEIGHT : DROPDOWN_MAX_HEIGHT;
+  const width = Math.min(targetWidth, Math.max(0, viewportWidth - VIEWPORT_MARGIN * 2));
   const left = clamp(
     rect.left,
     VIEWPORT_MARGIN,
@@ -54,10 +73,10 @@ const resolveDropdownStyle = (element: HTMLElement): CSSProperties => {
   const spaceBelow = viewportHeight - rect.bottom - VIEWPORT_MARGIN - DROPDOWN_OFFSET;
   const spaceAbove = rect.top - VIEWPORT_MARGIN - DROPDOWN_OFFSET;
   const direction =
-    spaceBelow >= DROPDOWN_MAX_HEIGHT || spaceBelow >= spaceAbove ? 'down' : 'up';
+    spaceBelow >= maxDropdownHeight || spaceBelow >= spaceAbove ? 'down' : 'up';
   const maxHeight = Math.max(
     0,
-    Math.min(DROPDOWN_MAX_HEIGHT, direction === 'down' ? spaceBelow : spaceAbove)
+    Math.min(maxDropdownHeight, direction === 'down' ? spaceBelow : spaceAbove)
   );
 
   return direction === 'down'
@@ -91,14 +110,19 @@ export function Select({
   ariaDescribedBy,
   fullWidth = true,
   id,
+  searchable = false,
+  searchPlaceholder,
+  emptyText,
 }: SelectProps) {
   const generatedId = useId();
   const selectId = id ?? generatedId;
   const listboxId = `${selectId}-listbox`;
   const [open, setOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const [dropdownStyle, setDropdownStyle] = useState<CSSProperties | null>(null);
   const isOpen = open && !disabled;
@@ -114,10 +138,23 @@ export function Select({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [disabled, open]);
 
+  useEffect(() => {
+    if (!isOpen) {
+      setSearchQuery('');
+      setHighlightedIndex(-1);
+      return;
+    }
+    if (!searchable || typeof window === 'undefined') return;
+    const frameId = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frameId);
+  }, [isOpen, searchable]);
+
   const updateDropdownStyle = useCallback(() => {
     if (!wrapRef.current) return;
-    setDropdownStyle(resolveDropdownStyle(wrapRef.current));
-  }, []);
+    setDropdownStyle(resolveDropdownStyle(wrapRef.current, searchable));
+  }, [searchable]);
 
   const scheduleDropdownStyleUpdate = useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -170,31 +207,44 @@ export function Select({
     };
   }, [isOpen, scheduleDropdownStyleUpdate, updateDropdownStyle]);
 
-  const selectedIndex = useMemo(() => options.findIndex((option) => option.value === value), [options, value]);
+  const visibleOptions = useMemo(
+    () => (searchable ? filterSelectOptions(options, searchQuery) : options),
+    [options, searchQuery, searchable]
+  );
+  const selected = useMemo(() => options.find((option) => option.value === value), [options, value]);
+  const visibleSelectedIndex = useMemo(
+    () => visibleOptions.findIndex((option) => option.value === value),
+    [visibleOptions, value]
+  );
   const resolvedHighlightedIndex =
-    highlightedIndex >= 0 ? highlightedIndex : selectedIndex >= 0 ? selectedIndex : options.length > 0 ? 0 : -1;
-  const selected = selectedIndex >= 0 ? options[selectedIndex] : undefined;
+    visibleOptions.length === 0
+      ? -1
+      : highlightedIndex >= 0 && highlightedIndex < visibleOptions.length
+        ? highlightedIndex
+        : visibleSelectedIndex >= 0
+          ? visibleSelectedIndex
+          : 0;
   const displayText = selected?.label ?? placeholder ?? '';
   const isPlaceholder = !selected && placeholder;
 
   const commitSelection = useCallback(
     (nextIndex: number) => {
-      const nextOption = options[nextIndex];
+      const nextOption = visibleOptions[nextIndex];
       if (!nextOption) return;
       onChange(nextOption.value);
       setOpen(false);
       setHighlightedIndex(nextIndex);
     },
-    [onChange, options]
+    [onChange, visibleOptions]
   );
 
   const moveHighlight = useCallback(
     (direction: 1 | -1) => {
-      if (options.length === 0) return;
-      const nextIndex = (resolvedHighlightedIndex + direction + options.length) % options.length;
+      if (visibleOptions.length === 0) return;
+      const nextIndex = (resolvedHighlightedIndex + direction + visibleOptions.length) % visibleOptions.length;
       setHighlightedIndex(nextIndex);
     },
-    [options.length, resolvedHighlightedIndex]
+    [visibleOptions.length, resolvedHighlightedIndex]
   );
 
   const handleKeyDown = useCallback(
@@ -219,14 +269,14 @@ export function Select({
           moveHighlight(-1);
           return;
         case 'Home':
-          if (!isOpen || options.length === 0) return;
+          if (!isOpen || visibleOptions.length === 0) return;
           event.preventDefault();
           setHighlightedIndex(0);
           return;
         case 'End':
-          if (!isOpen || options.length === 0) return;
+          if (!isOpen || visibleOptions.length === 0) return;
           event.preventDefault();
-          setHighlightedIndex(options.length - 1);
+          setHighlightedIndex(visibleOptions.length - 1);
           return;
         case 'Enter':
         case ' ': {
@@ -252,7 +302,38 @@ export function Select({
           return;
       }
     },
-    [commitSelection, disabled, isOpen, moveHighlight, options.length, resolvedHighlightedIndex]
+    [commitSelection, disabled, isOpen, moveHighlight, visibleOptions.length, resolvedHighlightedIndex]
+  );
+
+  const handleSearchKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLInputElement>) => {
+      switch (event.key) {
+        case 'ArrowDown':
+          event.preventDefault();
+          moveHighlight(1);
+          return;
+        case 'ArrowUp':
+          event.preventDefault();
+          moveHighlight(-1);
+          return;
+        case 'Enter':
+          event.preventDefault();
+          if (resolvedHighlightedIndex >= 0) {
+            commitSelection(resolvedHighlightedIndex);
+          }
+          return;
+        case 'Escape':
+          event.preventDefault();
+          setOpen(false);
+          return;
+        case 'Tab':
+          setOpen(false);
+          return;
+        default:
+          return;
+      }
+    },
+    [commitSelection, moveHighlight, resolvedHighlightedIndex]
   );
 
   useEffect(() => {
@@ -267,35 +348,63 @@ export function Select({
           <div
             ref={dropdownRef}
             className={styles.dropdown}
-            id={listboxId}
-            role="listbox"
-            aria-label={ariaLabel}
             style={dropdownStyle}
           >
-            {options.map((opt, index) => {
-              const active = opt.value === value;
-              const highlighted = index === resolvedHighlightedIndex;
-              return (
-                <button
-                  key={opt.value}
-                  id={`${selectId}-option-${index}`}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  className={`${styles.option} ${active ? styles.optionActive : ''} ${highlighted ? styles.optionHighlighted : ''}`.trim()}
-                  onMouseEnter={() => setHighlightedIndex(index)}
-                  onKeyDown={handleKeyDown}
-                  onClick={() => commitSelection(index)}
-                >
-                  <span className={styles.optionLabel}>{opt.label}</span>
-                  {opt.suffix ? (
-                    <span className={styles.optionSuffix} aria-label={opt.suffixAriaLabel}>
-                      {opt.suffix}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
+            {searchable && (
+              <div className={styles.searchWrap}>
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  className={styles.searchInput}
+                  value={searchQuery}
+                  onChange={(event) => {
+                    setSearchQuery(event.target.value);
+                    setHighlightedIndex(0);
+                  }}
+                  onKeyDown={handleSearchKeyDown}
+                  onClick={(event) => event.stopPropagation()}
+                  placeholder={searchPlaceholder}
+                  aria-label={searchPlaceholder || ariaLabel}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+            )}
+            <div
+              className={styles.optionsList}
+              id={listboxId}
+              role="listbox"
+              aria-label={ariaLabel}
+            >
+              {visibleOptions.length === 0 ? (
+                <div className={styles.emptyState}>{emptyText ?? 'No results'}</div>
+              ) : (
+                visibleOptions.map((opt, index) => {
+                  const active = opt.value === value;
+                  const highlighted = index === resolvedHighlightedIndex;
+                  return (
+                    <button
+                      key={opt.value}
+                      id={`${selectId}-option-${index}`}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      className={`${styles.option} ${active ? styles.optionActive : ''} ${highlighted ? styles.optionHighlighted : ''}`.trim()}
+                      onMouseEnter={() => setHighlightedIndex(index)}
+                      onKeyDown={handleKeyDown}
+                      onClick={() => commitSelection(index)}
+                    >
+                      <span className={styles.optionLabel}>{opt.label}</span>
+                      {opt.suffix ? (
+                        <span className={styles.optionSuffix} aria-label={opt.suffixAriaLabel}>
+                          {opt.suffix}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })
+              )}
+            </div>
           </div>
         )
       : null;

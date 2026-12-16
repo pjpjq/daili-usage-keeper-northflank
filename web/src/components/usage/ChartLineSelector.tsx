@@ -88,6 +88,9 @@ export function ChartLineSelector({
               value={line}
               options={options}
               onChange={(value) => handleChange(index, value)}
+              searchable
+              searchPlaceholder={t('usage_stats.search_model_placeholder')}
+              emptyText={t('usage_stats.no_matching_models')}
             />
             {chartLines.length > 1 && (
               <Button variant="danger" size="sm" onClick={() => handleRemove(index)}>

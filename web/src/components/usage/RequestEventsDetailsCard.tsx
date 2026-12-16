@@ -331,6 +331,9 @@ export function RequestEventsDetailsCard({
               className={styles.requestEventsSelect}
               ariaLabel={t('usage_stats.request_events_filter_model')}
               fullWidth={false}
+              searchable
+              searchPlaceholder={t('usage_stats.search_model_placeholder')}
+              emptyText={t('usage_stats.no_matching_models')}
             />
           </label>
           <label className={styles.requestEventsFilterItem}>
