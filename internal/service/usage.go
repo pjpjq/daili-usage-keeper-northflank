@@ -203,6 +203,7 @@ func (s *usageService) ListUsageEvents(ctx context.Context, filter UsageFilter) 
 		Offset:    filter.Offset,
 		Model:     filter.Model,
 		Source:    filter.Source,
+		Sources:   filter.Sources,
 		AuthIndex: filter.AuthIndex,
 		AuthType:  filter.AuthType,
 		Provider:  filter.Provider,

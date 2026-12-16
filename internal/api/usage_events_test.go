@@ -293,3 +293,91 @@ func TestUsageCredentialsReturnsAggregatedRows(t *testing.T) {
 		t.Fatalf("expected resolved time bounds in filter, got %+v", provider.lastFilter)
 	}
 }
+
+func TestUsageEventsResolvesSpecificProviderForGenericAPIKeyEvents(t *testing.T) {
+	provider := &usageEventsStub{events: []service.UsageEventRecord{
+		{
+			ID:        101,
+			Timestamp: time.Date(2026, 12, 16, 4, 30, 0, 0, time.UTC),
+			Model:     "gpt-5.3-codex",
+			AuthType:  "apikey",
+			Provider:  "codex",
+			Source:    "sk-openminds-secret",
+			AuthIndex: "3314b95a8f167ade",
+			Failed:    true,
+			LatencyMS: 149,
+		},
+		{
+			ID:        102,
+			Timestamp: time.Date(2026, 12, 16, 4, 29, 0, 0, time.UTC),
+			Model:     "gpt-5.3-codex",
+			AuthType:  "apikey",
+			Provider:  "openai-compatible-cpr",
+			Source:    "sk-cpr-secret",
+			AuthIndex: "385b15371a9e9b87",
+			Failed:    false,
+			LatencyMS: 21000,
+		},
+		{
+			ID:        103,
+			Timestamp: time.Date(2026, 12, 16, 4, 28, 0, 0, time.UTC),
+			Model:     "gpt-5.3-codex",
+			AuthType:  "apikey",
+			Provider:  "codex",
+			Source:    "sk-unknown-legacy",
+			AuthIndex: "legacy-idx",
+			Failed:    true,
+			LatencyMS: 120,
+		},
+	}}
+	identities := usageIdentitiesStub{items: []models.UsageIdentity{
+		{ID: 1, Name: "openminds.one", AuthType: models.UsageIdentityAuthTypeAIProvider, AuthTypeName: "apikey", Identity: "sk-openminds-secret", Type: "codex", Provider: "openminds.one", TotalRequests: 10},
+		{ID: 2, Name: "cpr", AuthType: models.UsageIdentityAuthTypeAIProvider, AuthTypeName: "apikey", Identity: "sk-cpr-secret", Type: "openai", Provider: "cpr", TotalRequests: 5},
+	}}
+	router := NewRouter(nil, nil, provider, nil, AuthConfig{}, nil, "", identities)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/usage/events?model=gpt-5.3-codex", nil)
+	resp := httptest.NewRecorder()
+
+	router.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", resp.Code, resp.Body.String())
+	}
+	body := resp.Body.String()
+	if contains(body, "sk-openminds-secret") || contains(body, "sk-cpr-secret") || contains(body, "sk-unknown-legacy") {
+		t.Fatalf("expected raw api keys never to appear in response body: %s", body)
+	}
+	if !contains(body, `"id":101`) || !contains(body, `"source":"openminds.one"`) || !contains(body, `"source_type":"codex"`) || !contains(body, `"source_key":"provider:openminds.one"`) {
+		t.Fatalf("expected generic codex event to resolve to specific provider openminds.one with source_type codex: %s", body)
+	}
+	if !contains(body, `"id":102`) || !contains(body, `"source":"openai-compatible-cpr"`) || !contains(body, `"source_key":"provider:openai-compatible-cpr"`) {
+		t.Fatalf("expected concrete openai-compatible provider to remain unchanged: %s", body)
+	}
+	if !contains(body, `"id":103`) || !contains(body, `"source":"codex"`) || !contains(body, `"source_key":"provider:codex"`) {
+		t.Fatalf("expected unmatched codex event to fall back to codex: %s", body)
+	}
+}
+
+func TestUsageEventsProviderSourceFilterResolvesMatchingIdentitySources(t *testing.T) {
+	provider := &usageEventsStub{eventsPage: &service.UsageEventsPage{Events: []service.UsageEventRecord{}, TotalCount: 0, Page: 1, PageSize: 100, TotalPages: 0}}
+	identities := usageIdentitiesStub{items: []models.UsageIdentity{
+		{ID: 1, Name: "api.xingchiapi.com", AuthType: models.UsageIdentityAuthTypeAIProvider, AuthTypeName: "apikey", Identity: "sk-xc-1", Type: "codex", Provider: "api.xingchiapi.com", TotalRequests: 5},
+		{ID: 2, Name: "api.xingchiapi.com", AuthType: models.UsageIdentityAuthTypeAIProvider, AuthTypeName: "apikey", Identity: "sk-xc-2", Type: "codex", Provider: "api.xingchiapi.com", TotalRequests: 3},
+		{ID: 3, Name: "openminds.one", AuthType: models.UsageIdentityAuthTypeAIProvider, AuthTypeName: "apikey", Identity: "sk-om-1", Type: "codex", Provider: "openminds.one", TotalRequests: 10},
+	}}
+	router := NewRouter(nil, nil, provider, nil, AuthConfig{}, nil, "", identities)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/usage/events?source=provider:api.xingchiapi.com", nil)
+	resp := httptest.NewRecorder()
+
+	router.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", resp.Code, resp.Body.String())
+	}
+	if provider.lastFilter.AuthType != "apikey" || provider.lastFilter.Provider != "" || provider.lastFilter.Source != "" {
+		t.Fatalf("expected resolved identity source filter, got %+v", provider.lastFilter)
+	}
+	if len(provider.lastFilter.Sources) != 2 || provider.lastFilter.Sources[0] != "sk-xc-1" || provider.lastFilter.Sources[1] != "sk-xc-2" {
+		t.Fatalf("expected both api.xingchiapi.com sources in filter, got %+v", provider.lastFilter.Sources)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -830,7 +831,7 @@ func flattenProviderMetadata(cfg cpa.ProviderMetadataConfig) []providerMetadataI
 	}
 	appendProviderEntries := func(providerType string, configs []cpa.ProviderKeyConfig) {
 		for _, cfg := range configs {
-			displayName := firstNonEmpty(cfg.Name, providerType)
+			displayName := firstNonEmpty(cfg.Name, providerBaseURLDisplayName(cfg.BaseURL), providerType)
 			appendItem(cfg.APIKey, providerType, displayName)
 		}
 	}
@@ -848,6 +849,29 @@ func flattenProviderMetadata(cfg cpa.ProviderMetadataConfig) []providerMetadataI
 	}
 
 	return items
+}
+
+func providerBaseURLDisplayName(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	candidate := trimmed
+	if !strings.Contains(candidate, "://") {
+		if !strings.Contains(candidate, ".") && !strings.Contains(candidate, ":") {
+			return ""
+		}
+		candidate = "https://" + candidate
+	}
+	parsed, err := url.Parse(candidate)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Host))
+	if host == "" || strings.ContainsAny(host, " \t\r\n") {
+		return ""
+	}
+	return host
 }
 
 func firstNonEmpty(values ...string) string {

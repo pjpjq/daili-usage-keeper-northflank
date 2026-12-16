@@ -148,9 +148,10 @@ type ProviderMetadataConfig struct {
 }
 
 type ProviderKeyConfig struct {
-	APIKey string
-	Prefix string
-	Name   string
+	APIKey  string
+	Prefix  string
+	Name    string
+	BaseURL string
 }
 
 func (p *ProviderKeyConfig) UnmarshalJSON(data []byte) error {
@@ -161,6 +162,7 @@ func (p *ProviderKeyConfig) UnmarshalJSON(data []byte) error {
 	p.APIKey = firstString(raw, "apiKey", "api-key", "key")
 	p.Prefix = firstString(raw, "prefix")
 	p.Name = firstString(raw, "name")
+	p.BaseURL = firstString(raw, "baseUrl", "base-url", "baseURL")
 	return nil
 }
 

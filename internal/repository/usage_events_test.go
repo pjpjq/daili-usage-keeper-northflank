@@ -274,3 +274,31 @@ func TestListUsageAnalysisWithFilterAggregatesApisAndModels(t *testing.T) {
 		t.Fatalf("unexpected claude-sonnet model row: %+v", row)
 	}
 }
+
+func TestListUsageEventsWithFilterFiltersByMultipleSources(t *testing.T) {
+	db, err := OpenDatabase(config.Config{SQLitePath: filepath.Join(t.TempDir(), "usage-events-sources.db")})
+	if err != nil {
+		t.Fatalf("OpenDatabase returned error: %v", err)
+	}
+	closeTestDatabase(t, db)
+
+	events := []models.UsageEvent{
+		{EventKey: "ev-1", APIGroupKey: "k", Model: "gpt-5.3-codex", AuthType: "apikey", Provider: "codex", Source: "sk-xc-1", Timestamp: time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)},
+		{EventKey: "ev-2", APIGroupKey: "k", Model: "gpt-5.3-codex", AuthType: "apikey", Provider: "codex", Source: "sk-xc-2", Timestamp: time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC), Failed: true},
+		{EventKey: "ev-3", APIGroupKey: "k", Model: "gpt-5.3-codex", AuthType: "apikey", Provider: "codex", Source: "sk-om-1", Timestamp: time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)},
+	}
+	if _, _, err := InsertUsageEvents(db, events); err != nil {
+		t.Fatalf("InsertUsageEvents returned error: %v", err)
+	}
+
+	page, err := ListUsageEventsWithFilter(db, UsageQueryFilter{AuthType: "apikey", Sources: []string{"sk-xc-1", "sk-xc-2"}})
+	if err != nil {
+		t.Fatalf("ListUsageEventsWithFilter returned error: %v", err)
+	}
+	if page.TotalCount != 2 || len(page.Events) != 2 {
+		t.Fatalf("expected 2 matching events, got total=%d len=%d", page.TotalCount, len(page.Events))
+	}
+	if page.Events[0].Source != "sk-xc-2" || page.Events[1].Source != "sk-xc-1" {
+		t.Fatalf("unexpected filtered events: %+v", page.Events)
+	}
+}

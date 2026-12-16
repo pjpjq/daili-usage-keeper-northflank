@@ -446,3 +446,22 @@ func TestFetchOpenAICompatibilityUsesDedicatedEndpoint(t *testing.T) {
 		t.Fatalf("unexpected openai compatibility payload: %#v", result.Payload)
 	}
 }
+
+func TestFetchCodexAPIKeysParsesBaseURL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != cpaManagementCodexAPIKeyEndpoint {
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"codex-api-key":[{"api-key":"sk-openminds","base-url":"https://openminds.one/v1"},{"apiKey":"sk-omniai","baseUrl":"https://sub.omniai.cc/v1"}]}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "management-secret", 2*time.Second)
+	result, err := client.FetchCodexAPIKeys(context.Background())
+	if err != nil {
+		t.Fatalf("FetchCodexAPIKeys returned error: %v", err)
+	}
+	if len(result.Payload) != 2 || result.Payload[0].BaseURL != "https://openminds.one/v1" || result.Payload[1].BaseURL != "https://sub.omniai.cc/v1" {
+		t.Fatalf("unexpected codex api key payload: %#v", result.Payload)
+	}
+}

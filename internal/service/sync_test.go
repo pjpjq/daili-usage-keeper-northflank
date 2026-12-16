@@ -822,6 +822,46 @@ func TestSyncMetadataWritesProviderMetadataToUsageIdentities(t *testing.T) {
 	assertTableNotExists(t, db, "provider_metadata")
 }
 
+func TestSyncMetadataDerivesProviderNameFromBaseURLHostWhenNameMissing(t *testing.T) {
+	db := openSyncTestDatabase(t)
+	service := NewSyncServiceWithOptions(db, SyncServiceOptions{
+		BaseURL: "https://cpa.example.com",
+		MetadataFetcher: stubMetadataFetcher{providerConfig: cpa.ProviderMetadataConfig{
+			CodexAPIKeys: []cpa.ProviderKeyConfig{
+				{APIKey: "sk-openminds", BaseURL: "https://OpenMinds.One/v1"},
+				{APIKey: "sk-named", Name: "Custom Named", BaseURL: "https://ignored.example.com/v1"},
+				{APIKey: "sk-userinfo", BaseURL: "https://user:pass@api.example.com:8443/v1"},
+				{APIKey: "sk-bare", BaseURL: "sub.omniai.cc/v1"},
+				{APIKey: "sk-empty", BaseURL: ""},
+				{APIKey: "sk-invalid", BaseURL: "not-a-host"},
+			},
+		}},
+	})
+
+	if err := service.SyncMetadata(context.Background()); err != nil {
+		t.Fatalf("SyncMetadata returned error: %v", err)
+	}
+	items, err := repository.ListUsageIdentities(context.Background(), db)
+	if err != nil {
+		t.Fatalf("list usage identities: %v", err)
+	}
+	byIdentity := usageIdentitiesByIdentity(items)
+	expected := map[string]string{
+		"sk-openminds": "openminds.one",
+		"sk-named":     "Custom Named",
+		"sk-userinfo":  "api.example.com:8443",
+		"sk-bare":      "sub.omniai.cc",
+		"sk-empty":     "codex",
+		"sk-invalid":   "codex",
+	}
+	for key, want := range expected {
+		got := byIdentity[key]
+		if got.Name != want || got.Provider != want || got.Type != "codex" {
+			t.Fatalf("identity %s: want name/provider=%q type=codex, got %+v", key, want, got)
+		}
+	}
+}
+
 func TestSyncMetadataKeepsProviderIdentityWhenPrefixEqualsAPIKey(t *testing.T) {
 	db := openSyncTestDatabase(t)
 	service := NewSyncServiceWithOptions(db, SyncServiceOptions{

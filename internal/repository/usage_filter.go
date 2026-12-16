@@ -16,6 +16,7 @@ type UsageQueryFilter struct {
 	Offset    int
 	Model     string
 	Source    string
+	Sources   []string
 	AuthIndex string
 	AuthType  string
 	Provider  string

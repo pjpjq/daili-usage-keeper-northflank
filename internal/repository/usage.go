@@ -163,7 +163,9 @@ func applyUsageEventsListFilter(query *gorm.DB, filter UsageQueryFilter) *gorm.D
 	if provider := strings.TrimSpace(filter.Provider); provider != "" {
 		query = query.Where("TRIM(provider) = ?", provider)
 	}
-	if source := strings.TrimSpace(filter.Source); source != "" {
+	if len(filter.Sources) > 0 {
+		query = query.Where("source IN ?", filter.Sources)
+	} else if source := strings.TrimSpace(filter.Source); source != "" {
 		if authIndex := strings.TrimSpace(filter.AuthIndex); authIndex != "" && strings.TrimSpace(filter.AuthType) == "oauth" {
 			query = query.Where("(auth_index = ? OR source = ?)", authIndex, source)
 		} else {

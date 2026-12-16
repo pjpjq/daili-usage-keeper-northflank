@@ -92,7 +92,12 @@ func registerUsageEventsRoute(
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		if err := applyUsageEventsSourceFilter(&filter); err != nil {
+		identities, err := loadUsageResolutionData(c, usageIdentityProvider)
+		if err != nil {
+			writeInternalError(c, "load usage resolution data failed", err)
+			return
+		}
+		if err := applyUsageEventsSourceFilter(&filter, identities); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -102,14 +107,8 @@ func registerUsageEventsRoute(
 			writeInternalError(c, "list usage events failed", err)
 			return
 		}
-
-		identities, err := loadUsageResolutionData(c, usageIdentityProvider)
-		if err != nil {
-			writeInternalError(c, "load usage resolution data failed", err)
-			return
-		}
 		c.JSON(http.StatusOK, usageEventsResponse{
-			Events:     buildUsageEventsPayload(rows.Events),
+			Events:     buildUsageEventsPayload(rows.Events, identities),
 			Models:     rows.Models,
 			Sources:    buildUsageSourceFilterOptions(rows.Sources, identities),
 			TotalCount: rows.TotalCount,
@@ -120,7 +119,7 @@ func registerUsageEventsRoute(
 	})
 }
 
-func applyUsageEventsSourceFilter(filter *service.UsageFilter) error {
+func applyUsageEventsSourceFilter(filter *service.UsageFilter, identities []models.UsageIdentity) error {
 	if filter == nil {
 		return nil
 	}
@@ -136,6 +135,7 @@ func applyUsageEventsSourceFilter(filter *service.UsageFilter) error {
 		filter.AuthType = "oauth"
 		filter.AuthIndex = value
 		filter.Source = value
+		filter.Sources = nil
 		filter.Provider = ""
 		return nil
 	}
@@ -145,29 +145,65 @@ func applyUsageEventsSourceFilter(filter *service.UsageFilter) error {
 			return fmt.Errorf("source provider filter value is required")
 		}
 		filter.AuthType = "apikey"
-		filter.Provider = value
 		filter.Source = ""
 		filter.AuthIndex = ""
+		if matchedSources := providerIdentitySourcesForLabel(identities, value); len(matchedSources) > 0 {
+			filter.Provider = ""
+			filter.Sources = matchedSources
+		} else {
+			filter.Provider = value
+			filter.Sources = nil
+		}
 	}
 	return nil
 }
 
-func buildUsageEventsPayload(rows []service.UsageEventRecord) []usageEventPayload {
+func providerIdentitySourcesForLabel(identities []models.UsageIdentity, label string) []string {
+	target := strings.TrimSpace(label)
+	if target == "" || len(identities) == 0 {
+		return nil
+	}
+	sources := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, identity := range identities {
+		if identity.AuthType != models.UsageIdentityAuthTypeAIProvider {
+			continue
+		}
+		option, ok := usageSourceFilterOptionFromIdentity(identity)
+		if !ok || option.Label != target {
+			continue
+		}
+		rawSource := strings.TrimSpace(identity.Identity)
+		if rawSource == "" {
+			continue
+		}
+		if _, exists := seen[rawSource]; exists {
+			continue
+		}
+		seen[rawSource] = struct{}{}
+		sources = append(sources, rawSource)
+	}
+	return sources
+}
+
+func buildUsageEventsPayload(rows []service.UsageEventRecord, identities []models.UsageIdentity) []usageEventPayload {
 	if len(rows) == 0 {
 		return []usageEventPayload{}
 	}
+	resolver := newUsageSourceResolver(identities)
 	payload := make([]usageEventPayload, 0, len(rows))
 	for _, row := range rows {
-		source, sourceKey := usageEventPublicSource(row)
+		source, sourceKey, sourceType := usageEventPublicSource(row, resolver)
 		payload = append(payload, usageEventPayload{
-			ID:        row.ID,
-			Timestamp: row.Timestamp.UTC().Format(time.RFC3339),
-			Model:     row.Model,
-			Source:    source,
-			SourceKey: sourceKey,
-			AuthIndex: row.AuthIndex,
-			Failed:    row.Failed,
-			LatencyMS: row.LatencyMS,
+			ID:         row.ID,
+			Timestamp:  row.Timestamp.UTC().Format(time.RFC3339),
+			Model:      row.Model,
+			Source:     source,
+			SourceType: sourceType,
+			SourceKey:  sourceKey,
+			AuthIndex:  row.AuthIndex,
+			Failed:     row.Failed,
+			LatencyMS:  row.LatencyMS,
 			Tokens: usageEventTokenPayload{
 				InputTokens:     row.InputTokens,
 				OutputTokens:    row.OutputTokens,
@@ -180,23 +216,67 @@ func buildUsageEventsPayload(rows []service.UsageEventRecord) []usageEventPayloa
 	return payload
 }
 
-func usageEventPublicSource(row service.UsageEventRecord) (string, string) {
+func usageEventPublicSource(row service.UsageEventRecord, resolver usageSourceResolver) (string, string, string) {
 	switch strings.TrimSpace(row.AuthType) {
 	case "apikey":
+		if resolvedProvider, sourceType, ok := resolveSpecificAPIKeyProvider(row, resolver); ok {
+			return resolvedProvider, "provider:" + resolvedProvider, sourceType
+		}
 		provider := strings.TrimSpace(row.Provider)
 		if provider == "" {
 			provider = "AI Provider"
 		}
-		return provider, "provider:" + provider
+		return provider, "provider:" + provider, ""
 	case "oauth":
 		source := firstNonEmptyString(row.Source, row.AuthIndex, "unknown")
-		return source, "auth:" + source
+		return source, "auth:" + source, ""
 	default:
 		if provider := strings.TrimSpace(row.Provider); provider != "" {
-			return provider, "provider:" + provider
+			if resolvedProvider, sourceType, ok := resolveSpecificAPIKeyProvider(row, resolver); ok {
+				return resolvedProvider, "provider:" + resolvedProvider, sourceType
+			}
+			return provider, "provider:" + provider, ""
 		}
 		source := firstNonEmptyString(row.Source, row.AuthIndex, "unknown")
-		return source, "auth:" + source
+		return source, "auth:" + source, ""
+	}
+}
+
+func resolveSpecificAPIKeyProvider(row service.UsageEventRecord, resolver usageSourceResolver) (string, string, bool) {
+	rawSource := strings.TrimSpace(row.Source)
+	if rawSource == "" {
+		return "", "", false
+	}
+	identity, ok := resolver.providerIdentities[rawSource]
+	if !ok {
+		return "", "", false
+	}
+	identityType := safeAIProviderDisplayValue(identity.Type, identity.Identity, "")
+	rowProvider := strings.TrimSpace(row.Provider)
+	// Only enrich blank or generic provider types so concrete event providers like openai-compatible-* stay unchanged.
+	if rowProvider != "" && !strings.EqualFold(rowProvider, identityType) && !isGenericAPIKeyProvider(rowProvider) {
+		return "", "", false
+	}
+	specificProvider := firstNonEmptyString(
+		safeAIProviderDisplayValue(identity.Provider, identity.Identity, ""),
+		safeAIProviderDisplayValue(identity.Name, identity.Identity, ""),
+	)
+	if specificProvider == "" || strings.EqualFold(specificProvider, rowProvider) {
+		return "", "", false
+	}
+	sourceType := firstNonEmptyString(rowProvider, identityType)
+	if strings.EqualFold(sourceType, specificProvider) {
+		sourceType = ""
+	}
+	return specificProvider, sourceType, true
+}
+
+func isGenericAPIKeyProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "codex", "claude", "gemini", "vertex":
+		return true
+	default:
+		return false
 	}
 }
 
