@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildChartData, buildUsageFromDetails, filterUsageByWindow, filterUsageSnapshot, resolveUsageFilterWindow, sanitizeChartLines } from '@/utils/usage';
+import { buildChartData, buildUsageFromDetails, filterUsageByWindow, filterUsageSnapshot, getApiStats, resolveUsageFilterWindow, sanitizeChartLines } from '@/utils/usage';
 import type { UsageSnapshot } from '@/lib/types';
 
 afterEach(() => {
@@ -70,6 +70,34 @@ const usage: UsageSnapshot = {
     },
   },
 };
+
+describe('getApiStats', () => {
+  it('orders models within an API by token count descending', () => {
+    const provider = usage.apis['provider-a'];
+    const baseModel = provider.models['claude-sonnet'];
+    const apiStats = getApiStats({
+      ...usage,
+      apis: {
+        ...usage.apis,
+        'provider-a': {
+          ...provider,
+          models: {
+            'model-low': { ...baseModel, total_tokens: 100 },
+            'model-high': { ...baseModel, total_tokens: 300 },
+            'model-middle': { ...baseModel, total_tokens: 200 },
+          },
+        },
+      },
+    }, {});
+
+    expect(apiStats.map((api) => Object.keys(api.models))).toEqual([
+      ['model-high', 'model-middle', 'model-low'],
+    ]);
+    expect(apiStats.map((api) => Object.values(api.models).map((model) => model.tokens))).toEqual([
+      [300, 200, 100],
+    ]);
+  });
+});
 
 describe('local day usage buckets', () => {
   it('rebuilds day aggregate keys from the browser local day', () => {
