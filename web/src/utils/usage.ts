@@ -460,25 +460,27 @@ export function buildCandidateUsageSourceIds({ apiKey, prefix }: { apiKey?: stri
   return Array.from(set);
 }
 
+export function sortApiModelsByTokens<T extends { total_tokens: number }>(models: T[]): T[] {
+  return [...models].sort((left, right) => toNumber(right.total_tokens) - toNumber(left.total_tokens));
+}
+
 export function getApiStats(usage: UsagePayload | null, modelPrices: Record<string, ModelPrice>): ApiStats[] {
   if (!usage?.apis) return [];
   return Object.entries(usage.apis)
     .map(([endpoint, api]) => {
       const models: Record<string, ApiStatsModelSummary> = {};
       let totalCost = 0;
-      Object.entries(api.models ?? {})
-        .sort(([, left], [, right]) => toNumber(right.total_tokens) - toNumber(left.total_tokens))
-        .forEach(([modelName, model]) => {
-          models[modelName] = {
-            requests: toNumber(model.total_requests),
-            successCount: toNumber(model.success_count),
-            failureCount: toNumber(model.failure_count),
-            tokens: toNumber(model.total_tokens)
-          };
-          (model.details ?? []).forEach((detail) => {
-            totalCost += calculateCost({ ...detail, __modelName: modelName }, modelPrices);
-          });
+      Object.entries(api.models ?? {}).forEach(([modelName, model]) => {
+        models[modelName] = {
+          requests: toNumber(model.total_requests),
+          successCount: toNumber(model.success_count),
+          failureCount: toNumber(model.failure_count),
+          tokens: toNumber(model.total_tokens)
+        };
+        (model.details ?? []).forEach((detail) => {
+          totalCost += calculateCost({ ...detail, __modelName: modelName }, modelPrices);
         });
+      });
       return {
         endpoint,
         displayName: String(api.display_name ?? endpoint).trim() || endpoint,

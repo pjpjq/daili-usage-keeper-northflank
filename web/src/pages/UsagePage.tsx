@@ -45,6 +45,7 @@ import {
   getModelNamesFromUsage,
   resolveUsageFilterWindow,
   sanitizeChartLines,
+  sortApiModelsByTokens,
   type UsageFilterWindow,
   type UsageTimeRange
 } from '@/utils/usage';
@@ -1078,7 +1079,7 @@ export function UsagePage({ onAuthRequired }: { onAuthRequired?: () => void }) {
         const promptTokens = Math.max(inputTokens - cachedTokens, 0);
         return sum + ((promptTokens / 1_000_000) * pricing.prompt) + ((outputTokens / 1_000_000) * pricing.completion) + ((cachedTokens / 1_000_000) * pricing.cache);
       }, 0),
-      models: Object.fromEntries(api.models.map((model) => [model.model, {
+      models: Object.fromEntries(sortApiModelsByTokens(api.models).map((model) => [model.model, {
         requests: model.total_requests,
         successCount: model.success_count,
         failureCount: model.failure_count,

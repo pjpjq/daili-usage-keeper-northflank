@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildChartData, buildUsageFromDetails, filterUsageByWindow, filterUsageSnapshot, getApiStats, resolveUsageFilterWindow, sanitizeChartLines } from '@/utils/usage';
+import { buildChartData, buildUsageFromDetails, filterUsageByWindow, filterUsageSnapshot, resolveUsageFilterWindow, sanitizeChartLines, sortApiModelsByTokens } from '@/utils/usage';
 import type { UsageSnapshot } from '@/lib/types';
 
 afterEach(() => {
@@ -71,30 +71,25 @@ const usage: UsageSnapshot = {
   },
 };
 
-describe('getApiStats', () => {
-  it('orders models within an API by token count descending', () => {
-    const provider = usage.apis['provider-a'];
-    const baseModel = provider.models['claude-sonnet'];
-    const apiStats = getApiStats({
-      ...usage,
-      apis: {
-        ...usage.apis,
-        'provider-a': {
-          ...provider,
-          models: {
-            'model-low': { ...baseModel, total_tokens: 100 },
-            'model-high': { ...baseModel, total_tokens: 300 },
-            'model-middle': { ...baseModel, total_tokens: 200 },
-          },
-        },
-      },
-    }, {});
+describe('sortApiModelsByTokens', () => {
+  it('orders API models by token count descending without mutating the input', () => {
+    const models = [
+      { model: 'model-low', total_tokens: 100 },
+      { model: 'model-high', total_tokens: 300 },
+      { model: 'model-middle', total_tokens: 200 },
+    ];
+    const sortedModels = sortApiModelsByTokens(models);
 
-    expect(apiStats.map((api) => Object.keys(api.models))).toEqual([
-      ['model-high', 'model-middle', 'model-low'],
+    expect(sortedModels.map((model) => model.model)).toEqual([
+      'model-high',
+      'model-middle',
+      'model-low',
     ]);
-    expect(apiStats.map((api) => Object.values(api.models).map((model) => model.tokens))).toEqual([
-      [300, 200, 100],
+    expect(sortedModels.map((model) => model.total_tokens)).toEqual([300, 200, 100]);
+    expect(models.map((model) => model.model)).toEqual([
+      'model-low',
+      'model-high',
+      'model-middle',
     ]);
   });
 });
